@@ -1,5 +1,5 @@
-import { CreditCard, CardPurchase, Transaction } from '../types';
-import { parseDateMonthYear } from './formatters';
+import { CreditCard, CardPurchase, Transaction } from '../types.js';
+import { parseDateMonthYear } from './formatters.js';
 
 /**
  * Verifica com precisão se uma transação de movimentação representa a fatura de um determinado cartão de crédito.

@@ -1,8 +1,8 @@
-import { getAdminFirestore } from '../lib/firebase-admin';
+import { getAdminFirestore } from '../lib/firebase-admin.js';
 import {
   processTelegramQuery,
   type FinanceDataSnapshot,
-} from '../../src/utils/telegramBotEngine';
+} from '../../src/utils/telegramBotEngine.js';
 
 export const config = {
   maxDuration: 30,

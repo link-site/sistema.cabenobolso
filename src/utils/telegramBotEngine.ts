@@ -1,6 +1,6 @@
-import { Transaction, CreditCard, CardPurchase } from '../types';
-import { MONTH_NAMES, formatCurrency, parseDateMonthYear } from './formatters';
-import { isCardTransaction, getCardInvoiceForMonthYear } from './creditCardSync';
+import { Transaction, CreditCard, CardPurchase } from '../types.js';
+import { MONTH_NAMES, formatCurrency, parseDateMonthYear } from './formatters.js';
+import { isCardTransaction, getCardInvoiceForMonthYear } from './creditCardSync.js';
 
 export interface FinanceDataSnapshot {
   transactions: Transaction[];
