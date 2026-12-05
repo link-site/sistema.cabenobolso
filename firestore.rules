@@ -31,6 +31,15 @@ service cloud.firestore {
       );
     }
 
+    // Telegram webhook chat-to-user index (written by frontend, read by Admin SDK)
+    match /telegram_chat_index/{chatId} {
+      allow read: if false;
+      allow create, update: if isAuthenticated() && isAuthorizedEmail()
+        && request.resource.data.userId == request.auth.uid;
+      allow delete: if isAuthenticated() && isAuthorizedEmail()
+        && resource.data.userId == request.auth.uid;
+    }
+
     // User profiles and subcollections
     match /users/{userId} {
       allow read, write: if isAuthenticated() && request.auth.uid == userId && isAuthorizedEmail();

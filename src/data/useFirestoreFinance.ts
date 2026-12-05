@@ -11,10 +11,12 @@ import {
   query,
   where,
   setDoc,
+  orderBy,
+  limit,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
-import { Transaction, TagItem, CreditCard, CardPurchase, MarketItem, MarketPriceSearchRecord, TelegramBotConfig } from '../types';
+import { Transaction, TagItem, CreditCard, CardPurchase, MarketItem, MarketPriceSearchRecord, TelegramBotConfig, TelegramLogItem } from '../types';
 import {
   DEFAULT_TAGS,
   INITIAL_TRANSACTIONS,
@@ -65,39 +67,7 @@ export function useFirestoreFinance() {
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [hasInitializedFirestore, setHasInitializedFirestore] = useState<boolean>(false);
 
-  // Carrega configuração salva no servidor se disponível
-  useEffect(() => {
-    fetch('/api/telegram/config')
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.success && data.config) {
-          setTelegramConfig((prev) => {
-            const hasServerToken = Boolean(data.config.botToken && data.config.botToken.trim());
-            const hasPrevToken = Boolean(prev.botToken && prev.botToken.trim());
-
-            if (hasServerToken) {
-              return {
-                ...prev,
-                ...data.config,
-              };
-            } else if (hasPrevToken) {
-              // Restaura a configuração do cliente no servidor para iniciar a escuta
-              fetch('/api/telegram/config', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(prev),
-              }).catch(() => {});
-              return prev;
-            }
-            return {
-              ...prev,
-              ...data.config,
-            };
-          });
-        }
-      })
-      .catch(() => {});
-  }, []);
+  const [telegramLogs, setTelegramLogs] = useState<TelegramLogItem[]>([]);
 
   // References to keep track of unsubscriptions
   const unsubscribesRef = useRef<(() => void)[]>([]);
@@ -415,12 +385,6 @@ export function useFirestoreFinance() {
             try {
               localStorage.setItem(LOCAL_STORAGE_KEYS.TELEGRAM, JSON.stringify(tData));
             } catch {}
-            // Sincroniza com backend para manter polling ativo
-            fetch('/api/telegram/config', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(tData),
-            }).catch(() => {});
           }
         }
       },
@@ -429,7 +393,31 @@ export function useFirestoreFinance() {
       }
     );
 
-    unsubscribesRef.current = [unsubTx, unsubCards, unsubPurchases, unsubTags, unsubMarket, unsubMarketSearches, unsubTelegram];
+    // Listen to Telegram interaction logs
+    const logsQuery = query(
+      collection(db, 'users', userId, 'telegram_logs'),
+      orderBy('timestamp', 'desc'),
+      limit(50)
+    );
+    const unsubLogs = onSnapshot(
+      logsQuery,
+      (snapshot) => {
+        const logs: TelegramLogItem[] = snapshot.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            timestamp: d.timestamp || '',
+            type: d.type || 'info',
+            message: d.message || '',
+            from: d.from,
+          };
+        });
+        setTelegramLogs(logs);
+      },
+      () => {}
+    );
+
+    unsubscribesRef.current = [unsubTx, unsubCards, unsubPurchases, unsubTags, unsubMarket, unsubMarketSearches, unsubTelegram, unsubLogs];
 
     return () => {
       unsubscribesRef.current.forEach((unsub) => unsub());
@@ -449,19 +437,6 @@ export function useFirestoreFinance() {
     }
   }, [transactions, tags, cards, cardPurchases, marketItems, marketSearches, telegramConfig, user]);
 
-  // Sincronização automática para o Bot Telegram ter acesso total ao Orçamento e Cartões
-  useEffect(() => {
-    if (transactions.length > 0 || cards.length > 0 || cardPurchases.length > 0) {
-      const timer = setTimeout(() => {
-        fetch('/api/telegram/sync-data', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ transactions, cards, cardPurchases }),
-        }).catch((err) => console.warn('[Telegram Sync] Falha ao sincronizar dados com o bot:', err));
-      }, 400);
-      return () => clearTimeout(timer);
-    }
-  }, [transactions, cards, cardPurchases]);
 
   const updateTelegramConfig = async (newConfig: Partial<TelegramBotConfig>) => {
     const updated: TelegramBotConfig = {
@@ -473,29 +448,27 @@ export function useFirestoreFinance() {
       localStorage.setItem(LOCAL_STORAGE_KEYS.TELEGRAM, JSON.stringify(updated));
     } catch (e) {}
 
-    try {
-      const res = await fetch('/api/telegram/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updated),
-      });
-      const data = await res.json();
-      if (data.success && data.config) {
-        setTelegramConfig(data.config);
-        try {
-          localStorage.setItem(LOCAL_STORAGE_KEYS.TELEGRAM, JSON.stringify(data.config));
-        } catch (e) {}
-      }
-    } catch (err) {
-      console.warn('[Telegram] Erro ao sincronizar config com backend:', err);
-    }
-
     if (user) {
       try {
         const settingsRef = doc(db, 'users', user.uid, 'settings', 'telegram');
         await setDoc(settingsRef, updated, { merge: true });
       } catch (err) {
         console.warn('Erro ao salvar config telegram no Firestore:', err);
+      }
+
+      // Write chat index for webhook lookup
+      if (updated.chatId && updated.botToken) {
+        try {
+          const indexRef = doc(db, 'telegram_chat_index', updated.chatId);
+          await setDoc(indexRef, {
+            userId: user.uid,
+            botToken: updated.botToken,
+            enabled: updated.enabled ?? true,
+            updatedAt: new Date().toISOString(),
+          });
+        } catch (err) {
+          console.warn('Erro ao atualizar índice do Telegram:', err);
+        }
       }
     }
   };
@@ -1466,6 +1439,7 @@ export function useFirestoreFinance() {
     marketItems,
     marketSearches,
     telegramConfig,
+    telegramLogs,
     updateTelegramConfig,
 
     isLoading,

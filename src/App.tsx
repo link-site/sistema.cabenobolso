@@ -70,6 +70,7 @@ function MainApp() {
     addMarketSearchRecord,
     clearMarketSearches,
     telegramConfig,
+    telegramLogs,
     updateTelegramConfig,
   } = useFirestoreFinance();
 
@@ -217,6 +218,7 @@ function MainApp() {
                   cards={cards}
                   cardPurchases={cardPurchases}
                   telegramConfig={telegramConfig}
+                  telegramLogs={telegramLogs}
                   onUpdateTelegramConfig={updateTelegramConfig}
                   onNavigateToBudget={(year, month) => {
                     setTargetBudgetMonth({ year, month });

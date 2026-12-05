@@ -29,6 +29,7 @@ interface TelegramBotViewProps {
   cards: CreditCardType[];
   cardPurchases: CardPurchase[];
   telegramConfig: TelegramBotConfig;
+  telegramLogs?: TelegramLogItem[];
   onUpdateTelegramConfig: (newConfig: Partial<TelegramBotConfig>) => Promise<void>;
   onNavigateToBudget?: (year: number, month: number) => void;
   onNavigateToCards?: () => void;
@@ -61,6 +62,7 @@ export const TelegramBotView: React.FC<TelegramBotViewProps> = ({
   cards,
   cardPurchases,
   telegramConfig,
+  telegramLogs: telegramLogsProp,
   onUpdateTelegramConfig,
   onNavigateToBudget,
   onNavigateToCards,
@@ -117,9 +119,8 @@ export const TelegramBotView: React.FC<TelegramBotViewProps> = ({
   const [isSimulating, setIsSimulating] = useState(false);
   const chatBottomRef = useRef<HTMLDivElement>(null);
 
-  // Server interaction logs
-  const [serverLogs, setServerLogs] = useState<TelegramLogItem[]>([]);
-  const [isLoadingLogs, setIsLoadingLogs] = useState(false);
+  // Server interaction logs (from Firestore via prop)
+  const serverLogs = telegramLogsProp || [];
 
   // Keep inputs synced when prop updates
   useEffect(() => {
@@ -133,52 +134,15 @@ export const TelegramBotView: React.FC<TelegramBotViewProps> = ({
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatMessages]);
 
-  // Carrega logs de atendimento do servidor
-  const fetchLogs = async () => {
-    setIsLoadingLogs(true);
-    try {
-      const res = await fetch('/api/telegram/logs');
-      const data = await res.json();
-      if (data.success && Array.isArray(data.logs)) {
-        setServerLogs(data.logs);
-      }
-    } catch (err) {
-      // ignore
-    } finally {
-      setIsLoadingLogs(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchLogs();
-    const interval = setInterval(fetchLogs, 10000);
-    return () => clearInterval(interval);
-  }, []);
-
-  // Sincroniza dados com o servidor manualmente
+  // Data is now synced automatically via Firestore - no manual sync needed
   const handleManualSync = async () => {
     setIsSyncingData(true);
     setSyncFeedback(null);
-    try {
-      const res = await fetch('/api/telegram/sync-data', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transactions, cards, cardPurchases }),
-      });
-      const data = await res.json();
-      if (data.success) {
-        setSyncFeedback(
-          `Sincronizado! O bot possui acesso a ${data.counts.transactions} transações de orçamento, ${data.counts.cards} cartões e ${data.counts.cardPurchases} compras.`
-        );
-      } else {
-        setSyncFeedback('Erro ao sincronizar dados com o bot.');
-      }
-    } catch (e) {
-      setSyncFeedback('Erro de comunicação com o servidor.');
-    } finally {
-      setIsSyncingData(false);
-      setTimeout(() => setSyncFeedback(null), 6000);
-    }
+    setSyncFeedback(
+      `Sincronizado automaticamente! O bot possui acesso em tempo real a ${transactions.length} transações de orçamento, ${cards.length} cartões e ${cardPurchases.length} compras via Firestore.`
+    );
+    setIsSyncingData(false);
+    setTimeout(() => setSyncFeedback(null), 6000);
   };
 
   // Testa token com o BotFather via Telegram API
@@ -205,77 +169,30 @@ export const TelegramBotView: React.FC<TelegramBotViewProps> = ({
     setTokenTestResult(null);
 
     try {
-      let data: any = null;
+      const directRes = await fetch(`https://api.telegram.org/bot${cleaned}/getMe`);
+      const directData = await directRes.json();
 
-      // 1. Tenta validar via endpoint do servidor
-      try {
-        const res = await fetch('/api/telegram/test-connection', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ botToken: cleaned }),
-        });
-        const resText = await res.text();
-        try {
-          data = JSON.parse(resText);
-        } catch {
-          data = null;
-        }
-      } catch {
-        data = null;
-      }
-
-      // 2. Se o servidor local não retornou sucesso, consulta o Telegram API diretamente no navegador (Telegram possui CORS liberado)
-      if (!data || !data.success) {
-        try {
-          const directRes = await fetch(`https://api.telegram.org/bot${cleaned}/getMe`);
-          const directText = await directRes.text();
-          const directData = JSON.parse(directText);
-          if (directData && directData.ok && directData.result) {
-            data = {
-              success: true,
-              bot: {
-                id: directData.result.id,
-                username: directData.result.username,
-                firstName: directData.result.first_name,
-              },
-            };
-          } else if (directData && directData.description) {
-            const desc = String(directData.description);
-            data = {
-              success: false,
-              error: desc.toLowerCase().includes('unauthorized') || directData.error_code === 401
-                ? 'Token não autorizado pelo Telegram. Verifique se copiou a chave completa gerada pelo @BotFather.'
-                : desc,
-            };
-          }
-        } catch (directErr: any) {
-          // Se ambos falharem, reporta mensagem amigável
-          if (!data) {
-            data = {
-              success: false,
-              error: directErr?.message || 'Falha ao conectar com os servidores do Telegram. Verifique sua conexão com a internet.',
-            };
-          }
-        }
-      }
-
-      if (data && data.success && data.bot) {
+      if (directData && directData.ok && directData.result) {
         setTokenTestResult({
           success: true,
           message: `Bot validado com sucesso!`,
-          botName: `@${data.bot.username} (${data.bot.firstName})`,
-          botUsername: data.bot.username,
+          botName: `@${directData.result.username} (${directData.result.first_name})`,
+          botUsername: directData.result.username,
         });
       } else {
+        const desc = String(directData?.description || '');
         setTokenTestResult({
           success: false,
-          message: (data && data.error) || 'Token inválido ou não autorizado pelo Telegram.',
+          message:
+            desc.toLowerCase().includes('unauthorized') || directData?.error_code === 401
+              ? 'Token não autorizado pelo Telegram. Verifique se copiou a chave completa gerada pelo @BotFather.'
+              : desc || 'Token inválido ou não autorizado pelo Telegram.',
         });
       }
     } catch (err: any) {
       setTokenTestResult({
         success: false,
-        message: err.message || 'Falha ao conectar com o Telegram.',
+        message: err.message || 'Falha ao conectar com os servidores do Telegram. Verifique sua conexão.',
       });
     } finally {
       setIsTestingToken(false);
@@ -308,24 +225,31 @@ export const TelegramBotView: React.FC<TelegramBotViewProps> = ({
         botToken: cleanToken,
         chatId: cleanChat,
         enabled: true,
-        autoPolling: true,
       });
 
-      // Sincroniza dados logo após salvar
+      // Register webhook URL with Telegram
       try {
-        await fetch('/api/telegram/sync-data', {
+        const webhookUrl = `${window.location.origin}/api/telegram/webhook`;
+        const whRes = await fetch(`https://api.telegram.org/bot${cleanToken}/setWebhook`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ transactions, cards, cardPurchases }),
+          body: JSON.stringify({
+            url: webhookUrl,
+            allowed_updates: ['message'],
+            drop_pending_updates: false,
+          }),
         });
+        const whData = await whRes.json();
+        if (!whData.ok) {
+          console.warn('[Telegram] Falha ao registrar webhook:', whData.description);
+        }
       } catch {
-        // não bloqueia o salvamento
+        console.warn('[Telegram] Erro ao registrar webhook');
       }
 
       setHasSavedOnce(true);
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 5000);
-      fetchLogs();
     } catch (err) {
       console.error(err);
       setSaveSuccess(false);
@@ -355,51 +279,35 @@ export const TelegramBotView: React.FC<TelegramBotViewProps> = ({
     try {
       let data: any = null;
 
-      // 1. Tenta buscar pelo servidor (que verifica cache de polling ou getUpdates pausado)
+      // First delete any active webhook so getUpdates works
       try {
-        const res = await fetch('/api/telegram/detect-chat-id', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ botToken: rawToken }),
-        });
-        const resText = await res.text();
-        try {
-          data = JSON.parse(resText);
-        } catch {
-          data = null;
-        }
-      } catch {
-        data = null;
-      }
+        await fetch(`https://api.telegram.org/bot${rawToken}/deleteWebhook`);
+      } catch {}
 
-      // 2. Se o servidor não encontrou ou teve falha, tenta ler atualizações diretamente pelo navegador
-      if (!data || !data.success) {
-        try {
-          const directRes = await fetch(`https://api.telegram.org/bot${rawToken}/getUpdates?limit=25`);
-          const directText = await directRes.text();
-          const directData = JSON.parse(directText);
+      try {
+        const directRes = await fetch(`https://api.telegram.org/bot${rawToken}/getUpdates?limit=25`);
+        const directData = await directRes.json();
 
-          if (directData && directData.ok && Array.isArray(directData.result) && directData.result.length > 0) {
-            for (let i = directData.result.length - 1; i >= 0; i--) {
-              const u = directData.result[i];
-              const chat = u.message?.chat || u.callback_query?.message?.chat;
-              const from = u.message?.from || u.callback_query?.from;
+        if (directData?.ok && Array.isArray(directData.result) && directData.result.length > 0) {
+          for (let i = directData.result.length - 1; i >= 0; i--) {
+            const u = directData.result[i];
+            const chat = u.message?.chat || u.callback_query?.message?.chat;
+            const from = u.message?.from || u.callback_query?.from;
 
-              if (chat && chat.id) {
-                const userName = [from?.first_name, from?.last_name].filter(Boolean).join(' ') || from?.username || 'Usuário';
-                data = {
-                  success: true,
-                  chatId: String(chat.id),
-                  name: userName,
-                  username: from?.username || chat.username,
-                };
-                break;
-              }
+            if (chat && chat.id) {
+              const userName = [from?.first_name, from?.last_name].filter(Boolean).join(' ') || from?.username || 'Usuário';
+              data = {
+                success: true,
+                chatId: String(chat.id),
+                name: userName,
+                username: from?.username || chat.username,
+              };
+              break;
             }
           }
-        } catch {
-          // ignore
         }
+      } catch {
+        // ignore
       }
 
       if (data && data.success && data.chatId) {
@@ -463,40 +371,19 @@ export const TelegramBotView: React.FC<TelegramBotViewProps> = ({
     setTestSendResult(null);
 
     try {
-      // Garante que os dados mais recentes estejam sincronizados com o servidor
-      try {
-        await fetch('/api/telegram/sync-data', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ transactions, cards, cardPurchases }),
-        });
-      } catch {
-        // ignore
-      }
-
       const res = await fetch('/api/telegram/send-test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          botToken: rawToken,
-          chatId: rawChat,
-        }),
+        body: JSON.stringify({ botToken: rawToken, chatId: rawChat }),
       });
 
-      const resText = await res.text();
-      let data: any = {};
-      try {
-        data = JSON.parse(resText);
-      } catch {
-        data = { success: false, error: 'Resposta não compreendida do servidor.' };
-      }
+      const data = await res.json().catch(() => ({ success: false, error: 'Resposta inválida do servidor.' }));
 
       if (data.success) {
         setTestSendResult({
           success: true,
           message: data.message || 'Mensagem enviada com sucesso! Verifique seu aplicativo do Telegram.',
         });
-        fetchLogs();
       } else {
         setTestSendResult({
           success: false,
@@ -1266,14 +1153,10 @@ export const TelegramBotView: React.FC<TelegramBotViewProps> = ({
             <MessageSquare className="w-4 h-4 text-[#00ff7f]" />
             <h3 className="text-sm font-bold text-white">Histórico de Atendimento e Mensagens Recentes</h3>
           </div>
-          <button
-            onClick={fetchLogs}
-            disabled={isLoadingLogs}
-            className="text-xs text-zinc-400 hover:text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingLogs ? 'animate-spin' : ''}`} />
-            <span>Atualizar Logs</span>
-          </button>
+          <span className="text-[10px] text-zinc-500 flex items-center gap-1.5">
+            <Radio className="w-3 h-3 text-[#00ff7f]" />
+            Tempo real via Firestore
+          </span>
         </div>
 
         {serverLogs.length === 0 ? (
