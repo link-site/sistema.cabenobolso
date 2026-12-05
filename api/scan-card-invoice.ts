@@ -11,15 +11,12 @@ export const config = {
 
 let aiClient: GoogleGenAI | null = null;
 
-function getGeminiClient(customKey?: string): GoogleGenAI {
-  const key = customKey || process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY;
+function getGeminiClient(): GoogleGenAI {
+  const key = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY;
   if (!key) {
     throw new Error(
       'GEMINI_API_KEY não configurada. Adicione a variável GEMINI_API_KEY no painel da Vercel (Project Settings > Environment Variables).'
     );
-  }
-  if (customKey) {
-    return new GoogleGenAI({ apiKey: customKey });
   }
   if (!aiClient) {
     aiClient = new GoogleGenAI({ apiKey: key });
@@ -42,16 +39,20 @@ const generateWithTimeout = async (
 };
 
 export default async function handler(req: any, res: any) {
-  // CORS para permitir requisições do front-end na Vercel e navegadores
+  // CORS restrito: apenas origens permitidas
+  const allowedOrigins = (process.env.ALLOWED_ORIGINS || process.env.APP_URL || '')
+    .split(',')
+    .map((o: string) => o.trim())
+    .filter(Boolean);
   const origin = req.headers.origin;
-  if (origin) {
+  const isLocalhost = origin && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+  if (origin && (isLocalhost || allowedOrigins.includes(origin))) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
-  } else {
-    res.setHeader('Access-Control-Allow-Origin', '*');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -74,7 +75,7 @@ export default async function handler(req: any, res: any) {
       }
     }
 
-    const { image, mimeType = 'image/jpeg', defaultYear, apiKey } = body || {};
+    const { image, mimeType = 'image/jpeg', defaultYear } = body || {};
 
     if (!image) {
       return res.status(400).json({
@@ -138,7 +139,7 @@ Responda ESTRITAMENTE em formato JSON com a seguinte estrutura:
   ]
 }`;
 
-    const ai = getGeminiClient(apiKey);
+    const ai = getGeminiClient();
 
     const modelsToTry = ['gemini-3.8-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'];
     let response: any = null;
@@ -211,9 +212,9 @@ Responda ESTRITAMENTE em formato JSON com a seguinte estrutura:
       })),
     });
   } catch (error: any) {
-    console.error('Erro na API da Vercel (/api/scan-card-invoice):', error);
+    console.error('Erro na API da Vercel (/api/scan-card-invoice):', error?.message || error);
     const errMsg = String(error?.message || error || '');
-    let userFriendlyMsg = errMsg || 'Falha ao processar imagem da fatura.';
+    let userFriendlyMsg = 'Falha ao processar imagem da fatura.';
 
     if (errMsg.includes('GEMINI_API_KEY')) {
       userFriendlyMsg =

@@ -9,13 +9,10 @@ import { processTelegramQuery, FinanceDataSnapshot } from './src/utils/telegramB
 dotenv.config();
 
 let aiClient: GoogleGenAI | null = null;
-function getGeminiClient(customKey?: string): GoogleGenAI {
-  const apiKey = customKey || process.env.GEMINI_API_KEY;
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY não configurada no ambiente ou na requisição.');
-  }
-  if (customKey) {
-    return new GoogleGenAI({ apiKey: customKey });
+    throw new Error('GEMINI_API_KEY não configurada no ambiente.');
   }
   if (!aiClient) {
     aiClient = new GoogleGenAI({ apiKey });
@@ -27,14 +24,18 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  // Habilita CORS com suporte a credenciais (cookies) e origens externas/móveis
+  // --- CORS restrito: apenas origens permitidas ---
+  const allowedOrigins = (process.env.ALLOWED_ORIGINS || process.env.APP_URL || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+
   app.use((req, res, next) => {
     const origin = req.headers.origin;
-    if (origin) {
+    const isLocalhost = origin && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+    if (origin && (isLocalhost || allowedOrigins.includes(origin))) {
       res.header('Access-Control-Allow-Origin', origin);
       res.header('Access-Control-Allow-Credentials', 'true');
-    } else {
-      res.header('Access-Control-Allow-Origin', '*');
     }
     res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept');
@@ -44,9 +45,47 @@ async function startServer() {
     next();
   });
 
-  // Permite payloads de imagem em base64 até 50MB
-  app.use(express.json({ limit: '50mb' }));
-  app.use(express.urlencoded({ limit: '50mb', extended: true }));
+  // --- Security headers ---
+  app.use((req, res, next) => {
+    res.header('X-Content-Type-Options', 'nosniff');
+    res.header('X-Frame-Options', 'DENY');
+    res.header('X-XSS-Protection', '1; mode=block');
+    res.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  // --- Rate limiting simples por IP ---
+  const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
+  const RATE_LIMIT_WINDOW_MS = 60_000;
+  const RATE_LIMIT_MAX = 60;
+
+  app.use('/api/', (req, res, next) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const entry = rateLimitMap.get(ip);
+    if (!entry || now > entry.resetAt) {
+      rateLimitMap.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+      return next();
+    }
+    entry.count++;
+    if (entry.count > RATE_LIMIT_MAX) {
+      return res.status(429).json({ success: false, error: 'Muitas requisições. Aguarde um momento.' });
+    }
+    next();
+  });
+
+  // Limpa entradas expiradas do rate limit a cada 5 minutos
+  setInterval(() => {
+    const now = Date.now();
+    for (const [ip, entry] of rateLimitMap) {
+      if (now > entry.resetAt) rateLimitMap.delete(ip);
+    }
+  }, 300_000);
+
+  // Limite de payload reduzido para 10MB (suficiente para imagens de fatura)
+  app.use(express.json({ limit: '10mb' }));
+  app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
   // Health check
   app.get('/api/health', (req, res) => {
@@ -74,7 +113,7 @@ async function startServer() {
     res.setTimeout(65000);
 
     try {
-      const { image, mimeType = 'image/jpeg', defaultYear, apiKey } = req.body;
+      const { image, mimeType = 'image/jpeg', defaultYear } = req.body;
 
       if (!image) {
         return res.status(400).json({
@@ -83,9 +122,19 @@ async function startServer() {
         });
       }
 
+      // Validação básica do tamanho da imagem (max ~7MB em base64)
+      if (typeof image === 'string' && image.length > 10_000_000) {
+        return res.status(400).json({
+          success: false,
+          error: 'Imagem muito grande. Recorte a área das compras e envie novamente.',
+        });
+      }
+
       // Remove prefixo base64 se presente (ex: "data:image/jpeg;base64,")
       let base64Data = image;
       let detectedMimeType = mimeType;
+      // Valida que o mimeType é uma imagem permitida
+      const allowedMimeTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
       if (typeof image === 'string' && image.includes(';base64,')) {
         const matches = image.match(/^data:([A-Za-z-+/]+);base64,(.+)$/);
         if (matches && matches.length === 3) {
@@ -94,6 +143,9 @@ async function startServer() {
         } else {
           base64Data = image.split(';base64,')[1];
         }
+      }
+      if (!allowedMimeTypes.includes(detectedMimeType)) {
+        detectedMimeType = 'image/jpeg';
       }
 
       const contextYear = defaultYear || new Date().getFullYear();
@@ -138,7 +190,7 @@ Responda ESTRITAMENTE em formato JSON com a seguinte estrutura:
   ]
 }`;
 
-      const ai = getGeminiClient(apiKey);
+      const ai = getGeminiClient();
 
       // Modelos para tentar sequencialmente
       const modelsToTry = ['gemini-3.8-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'];
@@ -216,9 +268,9 @@ Responda ESTRITAMENTE em formato JSON com a seguinte estrutura:
         })),
       });
     } catch (error: any) {
-      console.error('Erro no /api/scan-card-invoice:', error);
+      console.error('Erro no /api/scan-card-invoice:', error?.message || error);
       const errMsg = String(error?.message || error || '');
-      let userFriendlyMsg = errMsg || 'Falha ao processar imagem da fatura.';
+      let userFriendlyMsg = 'Falha ao processar imagem da fatura.';
 
       if (errMsg.includes('reported as leaked') || errMsg.includes('API key was reported as leaked')) {
         userFriendlyMsg =
@@ -422,19 +474,23 @@ Responda ESTRITAMENTE em formato JSON com a seguinte estrutura:
 
   // Endpoint para pesquisar preços de itens de supermercado em Fortaleza com Gemini e fallback automático
   app.post('/api/search-market-prices', async (req, res) => {
-    const { itemName, category, apiKey } = req.body;
+    const { itemName, category } = req.body;
 
-    if (!itemName) {
+    if (!itemName || typeof itemName !== 'string' || itemName.trim().length === 0) {
       return res.status(400).json({
         success: false,
         error: 'O nome do item é obrigatório.',
       });
     }
 
+    // Limitar tamanho do nome do item para evitar prompt injection excessivo
+    const sanitizedItemName = itemName.trim().substring(0, 200);
+    const sanitizedCategory = (category || 'Geral').trim().substring(0, 50);
+
     try {
       let ai: GoogleGenAI | null = null;
       try {
-        ai = getGeminiClient(apiKey);
+        ai = getGeminiClient();
       } catch (keyErr) {
         console.warn('[Mercado Cotação] Gemini API Key indisponível.');
       }
@@ -442,8 +498,8 @@ Responda ESTRITAMENTE em formato JSON com a seguinte estrutura:
       if (ai) {
         const prompt = `Você é um pesquisador de preços de supermercados de Fortaleza, Ceará.
 Faça uma pesquisa com as informações mais recentes de preços para o produto exato especificado:
-- Produto Solicitado: "${itemName}"
-- Categoria: "${category || 'Geral'}"
+- Produto Solicitado: "${sanitizedItemName}"
+- Categoria: "${sanitizedCategory}"
 
 ATENÇÃO CRUCIAL ÀS REGRAS:
 1. Respeite com absoluta fidelidade o nome, tipo, volume ou tamanho pedido pelo usuário. Por exemplo: se o usuário pediu "Sabão Líquido 5 Litro", a cotação deve ser exclusivamente de sabão líquido em embalagem de 5 litros (NÃO pode virar sabão em pó nem embalagem pequena).
@@ -454,8 +510,8 @@ ATENÇÃO CRUCIAL ÀS REGRAS:
 
 Responda ESTRITAMENTE em formato JSON com este schema:
 {
-  "itemName": "${itemName}",
-  "category": "${category || 'Geral'}",
+  "itemName": "${sanitizedItemName}",
+  "category": "${sanitizedCategory}",
   "lowestPrice": 24.90,
   "cheapestSupermarket": "Atacadão",
   "highestPrice": 45.90,
@@ -475,7 +531,7 @@ Responda ESTRITAMENTE em formato JSON com este schema:
         const models = ['gemini-flash-latest', 'gemini-3.8-flash'];
         for (const m of models) {
           try {
-            console.log(`[Mercado Cotação] Cotando "${itemName}" com modelo ${m}...`);
+            console.log(`[Mercado Cotação] Cotando "${sanitizedItemName}" com modelo ${m}...`);
             const response = await generateWithTimeout(
               ai,
               m,
@@ -514,7 +570,7 @@ Responda ESTRITAMENTE em formato JSON com este schema:
                   time: now.toLocaleTimeString('pt-BR'),
                 };
 
-                console.log(`[Mercado Cotação] Cotação obtida com sucesso via ${m} para "${itemName}"!`);
+                console.log(`[Mercado Cotação] Cotação obtida com sucesso via ${m} para "${sanitizedItemName}"!`);
                 return res.json({
                   success: true,
                   source: 'gemini',
@@ -529,15 +585,15 @@ Responda ESTRITAMENTE em formato JSON com este schema:
       }
 
       // Se a IA não responder a tempo, aciona o benchmark dinâmico
-      const fallbackData = generateMarketBenchmarkPrices(itemName, category);
+      const fallbackData = generateMarketBenchmarkPrices(sanitizedItemName, sanitizedCategory);
       return res.json({
         success: true,
         source: 'benchmark',
         data: fallbackData,
       });
     } catch (error: any) {
-      console.error('Erro no /api/search-market-prices, retornando benchmark seguro:', error);
-      const safeData = generateMarketBenchmarkPrices(itemName, category);
+      console.error('Erro no /api/search-market-prices, retornando benchmark seguro.');
+      const safeData = generateMarketBenchmarkPrices(sanitizedItemName, sanitizedCategory);
       return res.json({
         success: true,
         source: 'benchmark-fallback',
@@ -548,15 +604,20 @@ Responda ESTRITAMENTE em formato JSON com este schema:
 
   // Endpoint em lote para varredura rápida de múltiplos itens de mercado com IA
   app.post('/api/search-market-prices-bulk', async (req, res) => {
-    const { items = [], apiKey } = req.body;
+    const { items = [] } = req.body;
     if (!Array.isArray(items) || items.length === 0) {
       return res.json({ success: true, results: [] });
+    }
+
+    // Limitar a quantidade de itens por requisição
+    if (items.length > 50) {
+      return res.status(400).json({ success: false, error: 'Máximo de 50 itens por requisição.' });
     }
 
     try {
       let ai: GoogleGenAI | null = null;
       try {
-        ai = getGeminiClient(apiKey);
+        ai = getGeminiClient();
       } catch (e) {
         // segue sem ai
       }
@@ -741,13 +802,21 @@ Retorne ESTRITAMENTE em formato JSON com o schema:
     }
   };
 
+  // Sanitiza texto para prevenir log injection e XSS
+  function sanitizeLogText(text: string): string {
+    if (!text) return '';
+    return text
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+      .substring(0, 2000);
+  }
+
   const addTelegramLog = (type: 'in' | 'out' | 'info' | 'error', message: string, from?: string) => {
     const item: ServerTelegramLog = {
       id: `${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       timestamp: new Date().toISOString(),
       type,
-      message,
-      from,
+      message: sanitizeLogText(message),
+      from: from ? sanitizeLogText(from) : undefined,
     };
     serverTelegramLogs.unshift(item);
     if (serverTelegramLogs.length > 80) {
@@ -1073,11 +1142,20 @@ Retorne ESTRITAMENTE em formato JSON com o schema:
 
   // --- ROTAS DO TELEGRAM BOT ---
 
-  // Retorna a configuração atual do bot
+  // Helper para mascarar tokens sensíveis na resposta
+  function maskToken(token: string): string {
+    if (!token || token.length < 8) return token ? '****' : '';
+    return token.substring(0, 4) + '****' + token.substring(token.length - 4);
+  }
+
+  // Retorna a configuração atual do bot (token mascarado)
   app.get('/api/telegram/config', (req, res) => {
     res.json({
       success: true,
-      config: serverTelegramConfig,
+      config: {
+        ...serverTelegramConfig,
+        botToken: maskToken(serverTelegramConfig.botToken),
+      },
       isPollingActive,
       dataCounts: {
         transactions: serverFinanceData.transactions?.length || 0,
@@ -1149,6 +1227,14 @@ Retorne ESTRITAMENTE em formato JSON com o schema:
   app.post('/api/telegram/sync-data', (req, res) => {
     try {
       const { transactions = [], cards = [], cardPurchases = [] } = req.body;
+
+      // Validação de limites para evitar abuso de armazenamento
+      if (!Array.isArray(transactions) || !Array.isArray(cards) || !Array.isArray(cardPurchases)) {
+        return res.status(400).json({ success: false, error: 'Dados inválidos.' });
+      }
+      if (transactions.length > 5000 || cards.length > 100 || cardPurchases.length > 10000) {
+        return res.status(400).json({ success: false, error: 'Limite de dados excedido.' });
+      }
 
       serverFinanceData = {
         transactions,
@@ -1477,6 +1563,15 @@ Retorne ESTRITAMENTE em formato JSON com o schema:
   // Webhook handler (caso o usuário opte por configurar Webhook direto no Telegram)
   app.post('/api/telegram/webhook', async (req, res) => {
     try {
+      // Verifica secret token se configurado (proteção contra webhooks forjados)
+      const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
+      if (webhookSecret) {
+        const receivedSecret = req.headers['x-telegram-bot-api-secret-token'];
+        if (receivedSecret !== webhookSecret) {
+          return res.sendStatus(403);
+        }
+      }
+
       const update = req.body;
       if (update && update.message && update.message.text) {
         const chatId = update.message.chat.id;
