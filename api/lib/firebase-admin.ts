@@ -29,6 +29,6 @@ export function getAdminFirestore(): Firestore {
     initializeApp({ credential: cert(credential) });
   }
 
-  db = getFirestore();
+  db = getFirestore('ai-studio-sistemacabenobol-ade2f6af-8ec7-4801-bd03-6f371499052e');
   return db;
 }
