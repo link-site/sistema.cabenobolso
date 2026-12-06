@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   ArrowLeft,
   Plus,
@@ -18,8 +18,10 @@ import {
   Info,
   Camera,
   Pencil,
+  HardDrive,
+  ChevronDown,
 } from 'lucide-react';
-import { CreditCard, CardPurchase } from '../types';
+import { CreditCard, CardPurchase, GoogleDriveSyncConfig } from '../types';
 import {
   formatCurrency,
   formatDateDisplay,
@@ -63,6 +65,8 @@ interface CardDetailViewProps {
   ) => void;
   onToggleCardPaid: (cardId: string) => void;
   onDeleteCard?: (id: string) => void;
+  googleDriveConfig?: GoogleDriveSyncConfig;
+  onUpdateGoogleDriveConfig?: (updated: Partial<GoogleDriveSyncConfig>) => Promise<void>;
 }
 
 export const CardDetailView: React.FC<CardDetailViewProps> = ({
@@ -76,6 +80,8 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
   onUpdatePurchaseGroup,
   onToggleCardPaid,
   onDeleteCard,
+  googleDriveConfig,
+  onUpdateGoogleDriveConfig,
 }) => {
   // Mês e ano ativo da fatura do cartão (mês seguinte ao calendário atual)
   const activeBilling = useMemo(() => getActiveCardBillingMonth(), []);
@@ -84,8 +90,22 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
   const [viewAllMonths, setViewAllMonths] = useState<boolean>(false);
   const [searchTerm, setSearchTerm] = useState<string>('');
 
-  // Modal for adding purchases
+  // Modal for adding purchases & Importar Print dropdown menu
   const [isAddPurchaseModalOpen, setIsAddPurchaseModalOpen] = useState<boolean>(false);
+  const [openModalWithDrivePicker, setOpenModalWithDrivePicker] = useState<boolean>(false);
+  const [isImportMenuOpen, setIsImportMenuOpen] = useState<boolean>(false);
+  const importMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isImportMenuOpen) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      if (importMenuRef.current && !importMenuRef.current.contains(event.target as Node)) {
+        setIsImportMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isImportMenuOpen]);
 
   // Modal for editing purchases
   const [editingPurchase, setEditingPurchase] = useState<CardPurchase | null>(null);
@@ -253,22 +273,89 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
             </button>
           )}
 
-          <button
-            id="btn-abrir-importar-print"
-            type="button"
-            onClick={() => setIsAddPurchaseModalOpen(true)}
-            className="flex items-center gap-2 px-3.5 py-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-white font-bold text-xs sm:text-sm border border-zinc-700/60 hover:border-[#00ff7f]/50 transition-all shadow"
-            title="Importar compras através de foto ou print do extrato do cartão"
-          >
-            <Camera className="w-4 h-4 text-[#00ff7f]" />
-            <span className="hidden sm:inline">Importar Print</span>
-          </button>
+          <div className="relative" ref={importMenuRef}>
+            <button
+              id="btn-abrir-importar-print"
+              type="button"
+              onClick={() => setIsImportMenuOpen((prev) => !prev)}
+              className="flex items-center gap-2 px-3.5 py-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-white font-bold text-xs sm:text-sm border border-zinc-700/60 hover:border-[#00ff7f]/50 transition-all shadow cursor-pointer"
+              title="Importar print do dispositivo ou do Google Drive"
+              aria-expanded={isImportMenuOpen}
+              aria-haspopup="menu"
+            >
+              <Camera className="w-4 h-4 text-[#00ff7f]" />
+              <span className="hidden sm:inline">Importar Print</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-zinc-400 transition-transform ${
+                  isImportMenuOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {isImportMenuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 mt-2 w-64 rounded-2xl bg-[#121218] border border-zinc-700/80 shadow-2xl shadow-black/70 p-1.5 z-40 animate-fadeIn"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setIsImportMenuOpen(false);
+                    setOpenModalWithDrivePicker(false);
+                    setIsAddPurchaseModalOpen(true);
+                  }}
+                  className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-zinc-800/90 text-left transition-colors cursor-pointer"
+                >
+                  <div className="w-8 h-8 rounded-lg bg-zinc-800 border border-zinc-700 flex items-center justify-center text-[#00ff7f] shrink-0">
+                    <Camera className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="block text-xs font-bold text-white">
+                      Enviar Foto / Print
+                    </span>
+                    <span className="block text-[10px] text-zinc-400 truncate">
+                      Escolher imagem do dispositivo
+                    </span>
+                  </div>
+                </button>
+
+                <button
+                  id="btn-importar-print-drive"
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setIsImportMenuOpen(false);
+                    setOpenModalWithDrivePicker(true);
+                    setIsAddPurchaseModalOpen(true);
+                  }}
+                  className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-zinc-800/90 text-left transition-colors cursor-pointer"
+                >
+                  <div className="w-8 h-8 rounded-lg bg-[#00ff7f]/10 border border-[#00ff7f]/30 flex items-center justify-center text-[#00ff7f] shrink-0">
+                    <HardDrive className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="block text-xs font-bold text-white">
+                      Pegar do Google Drive
+                    </span>
+                    <span className="block text-[10px] text-zinc-400 truncate">
+                      Pasta {googleDriveConfig?.cardFolderNames?.[card.id] || card.name} / Ano / Mês
+                    </span>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
 
           <button
             id="btn-abrir-adicionar-compras"
             type="button"
-            onClick={() => setIsAddPurchaseModalOpen(true)}
-            className="flex items-center gap-2 px-5 py-3 rounded-xl bg-[#00ff7f] hover:bg-[#10ef80] text-black font-extrabold text-xs sm:text-sm uppercase tracking-wider transition-all shadow-lg shadow-[#00ff7f]/25 hover:scale-[1.02]"
+            onClick={() => {
+              setIsImportMenuOpen(false);
+              setOpenModalWithDrivePicker(false);
+              setIsAddPurchaseModalOpen(true);
+            }}
+            className="flex items-center gap-2 px-5 py-3 rounded-xl bg-[#00ff7f] hover:bg-[#10ef80] text-black font-extrabold text-xs sm:text-sm uppercase tracking-wider transition-all shadow-lg shadow-[#00ff7f]/25 hover:scale-[1.02] cursor-pointer"
           >
             <Plus className="w-4 h-4 stroke-[3]" />
             <span>Adicionar Compras</span>
@@ -632,12 +719,19 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
         )}
       </div>
 
-      {/* Modal Adicionar Compras */}
+      {/* Modal Adicionar Compras / Importar Print */}
       <AddCardPurchaseModal
         isOpen={isAddPurchaseModalOpen}
-        onClose={() => setIsAddPurchaseModalOpen(false)}
+        onClose={() => {
+          setIsAddPurchaseModalOpen(false);
+          setOpenModalWithDrivePicker(false);
+        }}
         card={card}
+        existingPurchases={cardPurchases}
         onAddPurchase={onAddPurchase}
+        initialShowDrivePicker={openModalWithDrivePicker}
+        googleDriveConfig={googleDriveConfig}
+        onUpdateGoogleDriveConfig={onUpdateGoogleDriveConfig}
       />
 
       {/* Modal de Confirmação: Excluir Parcela Específica */}

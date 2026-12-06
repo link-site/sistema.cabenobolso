@@ -72,6 +72,8 @@ function MainApp() {
     telegramConfig,
     telegramLogs,
     updateTelegramConfig,
+    googleDriveConfig,
+    updateGoogleDriveConfig,
   } = useFirestoreFinance();
 
   const handleOpenAddCardModal = () => {
@@ -171,6 +173,8 @@ function MainApp() {
                   onUpdateCardPurchaseGroup={updateCardPurchaseGroup}
                   isAddModalOpen={isAddCardModalOpen}
                   setIsAddModalOpen={setIsAddCardModalOpen}
+                  googleDriveConfig={googleDriveConfig}
+                  onUpdateGoogleDriveConfig={updateGoogleDriveConfig}
                 />
               )}
 

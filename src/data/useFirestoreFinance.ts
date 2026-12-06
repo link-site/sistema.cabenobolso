@@ -11,12 +11,20 @@ import {
   query,
   where,
   setDoc,
-  orderBy,
-  limit,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
-import { Transaction, TagItem, CreditCard, CardPurchase, MarketItem, MarketPriceSearchRecord, TelegramBotConfig, TelegramLogItem } from '../types';
+import {
+  Transaction,
+  TagItem,
+  CreditCard,
+  CardPurchase,
+  MarketItem,
+  MarketPriceSearchRecord,
+  TelegramBotConfig,
+  GoogleDriveSyncConfig,
+  DEFAULT_GOOGLE_DRIVE_FOLDER_URL,
+} from '../types';
 import {
   DEFAULT_TAGS,
   INITIAL_TRANSACTIONS,
@@ -36,6 +44,17 @@ const LOCAL_STORAGE_KEYS = {
   MARKET_ITEMS: 'cabe_no_bolso_market_items_v1',
   MARKET_SEARCHES: 'cabe_no_bolso_market_searches_v1',
   TELEGRAM: 'cabe_no_bolso_telegram_v1',
+  GOOGLE_DRIVE: 'cabe_no_bolso_google_drive_v1',
+};
+
+const DEFAULT_GOOGLE_DRIVE_CONFIG: GoogleDriveSyncConfig = {
+  rootFolderUrl: DEFAULT_GOOGLE_DRIVE_FOLDER_URL,
+  enabled: false,
+  scheduleTime: '23:00',
+  alwaysCurrentMonth: true,
+  autoCreateMissingFolders: true,
+  cardFolderNames: {},
+  lastPushByCard: {},
 };
 
 export function useFirestoreFinance() {
@@ -63,11 +82,55 @@ export function useFirestoreFinance() {
     };
   });
 
+  const [googleDriveConfig, setGoogleDriveConfig] = useState<GoogleDriveSyncConfig>(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_STORAGE_KEYS.GOOGLE_DRIVE);
+      if (saved) {
+        return { ...DEFAULT_GOOGLE_DRIVE_CONFIG, ...JSON.parse(saved) };
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_GOOGLE_DRIVE_CONFIG;
+  });
+
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [hasInitializedFirestore, setHasInitializedFirestore] = useState<boolean>(false);
 
-  const [telegramLogs, setTelegramLogs] = useState<TelegramLogItem[]>([]);
+  // Carrega configuração salva no servidor se disponível
+  useEffect(() => {
+    fetch('/api/telegram/config')
+      .then((res) => res.json())
+      .then((data) => {
+        if (data.success && data.config) {
+          setTelegramConfig((prev) => {
+            const hasServerToken = Boolean(data.config.botToken && data.config.botToken.trim());
+            const hasPrevToken = Boolean(prev.botToken && prev.botToken.trim());
+
+            if (hasServerToken) {
+              return {
+                ...prev,
+                ...data.config,
+              };
+            } else if (hasPrevToken) {
+              // Restaura a configuração do cliente no servidor para iniciar a escuta
+              fetch('/api/telegram/config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(prev),
+              }).catch(() => {});
+              return prev;
+            }
+            return {
+              ...prev,
+              ...data.config,
+            };
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   // References to keep track of unsubscriptions
   const unsubscribesRef = useRef<(() => void)[]>([]);
@@ -385,6 +448,12 @@ export function useFirestoreFinance() {
             try {
               localStorage.setItem(LOCAL_STORAGE_KEYS.TELEGRAM, JSON.stringify(tData));
             } catch {}
+            // Sincroniza com backend para manter polling ativo
+            fetch('/api/telegram/config', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(tData),
+            }).catch(() => {});
           }
         }
       },
@@ -393,31 +462,47 @@ export function useFirestoreFinance() {
       }
     );
 
-    // Listen to Telegram interaction logs
-    const logsQuery = query(
-      collection(db, 'users', userId, 'telegram_logs'),
-      orderBy('timestamp', 'desc'),
-      limit(50)
-    );
-    const unsubLogs = onSnapshot(
-      logsQuery,
-      (snapshot) => {
-        const logs: TelegramLogItem[] = snapshot.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            id: docSnap.id,
-            timestamp: d.timestamp || '',
-            type: d.type || 'info',
-            message: d.message || '',
-            from: d.from,
+    // Listen to Google Drive Automation Settings (non-secret folder link & 23:00 schedule)
+    const driveSettingsRef = doc(db, 'users', userId, 'settings', 'googleDrive');
+    const unsubDrive = onSnapshot(
+      driveSettingsRef,
+      (docSnap) => {
+        if (docSnap.exists()) {
+          const dData = docSnap.data() as Partial<GoogleDriveSyncConfig>;
+          const merged: GoogleDriveSyncConfig = {
+            ...DEFAULT_GOOGLE_DRIVE_CONFIG,
+            ...dData,
+            cardFolderNames: {
+              ...DEFAULT_GOOGLE_DRIVE_CONFIG.cardFolderNames,
+              ...(dData.cardFolderNames || {}),
+            },
+            lastPushByCard: {
+              ...(dData.lastPushByCard || {}),
+            },
           };
-        });
-        setTelegramLogs(logs);
+          setGoogleDriveConfig(merged);
+          try {
+            localStorage.setItem(LOCAL_STORAGE_KEYS.GOOGLE_DRIVE, JSON.stringify(merged));
+          } catch {
+            // ignore
+          }
+        }
       },
-      () => {}
+      (error) => {
+        console.warn('Firestore Google Drive settings listener error:', error);
+      }
     );
 
-    unsubscribesRef.current = [unsubTx, unsubCards, unsubPurchases, unsubTags, unsubMarket, unsubMarketSearches, unsubTelegram, unsubLogs];
+    unsubscribesRef.current = [
+      unsubTx,
+      unsubCards,
+      unsubPurchases,
+      unsubTags,
+      unsubMarket,
+      unsubMarketSearches,
+      unsubTelegram,
+      unsubDrive,
+    ];
 
     return () => {
       unsubscribesRef.current.forEach((unsub) => unsub());
@@ -434,9 +519,23 @@ export function useFirestoreFinance() {
       localStorage.setItem(LOCAL_STORAGE_KEYS.MARKET_ITEMS, JSON.stringify(marketItems));
       localStorage.setItem(LOCAL_STORAGE_KEYS.MARKET_SEARCHES, JSON.stringify(marketSearches));
       localStorage.setItem(LOCAL_STORAGE_KEYS.TELEGRAM, JSON.stringify(telegramConfig));
+      localStorage.setItem(LOCAL_STORAGE_KEYS.GOOGLE_DRIVE, JSON.stringify(googleDriveConfig));
     }
-  }, [transactions, tags, cards, cardPurchases, marketItems, marketSearches, telegramConfig, user]);
+  }, [transactions, tags, cards, cardPurchases, marketItems, marketSearches, telegramConfig, googleDriveConfig, user]);
 
+  // Sincronização automática para o Bot Telegram ter acesso total ao Orçamento e Cartões
+  useEffect(() => {
+    if (transactions.length > 0 || cards.length > 0 || cardPurchases.length > 0) {
+      const timer = setTimeout(() => {
+        fetch('/api/telegram/sync-data', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ transactions, cards, cardPurchases }),
+        }).catch((err) => console.warn('[Telegram Sync] Falha ao sincronizar dados com o bot:', err));
+      }, 400);
+      return () => clearTimeout(timer);
+    }
+  }, [transactions, cards, cardPurchases]);
 
   const updateTelegramConfig = async (newConfig: Partial<TelegramBotConfig>) => {
     const updated: TelegramBotConfig = {
@@ -448,6 +547,23 @@ export function useFirestoreFinance() {
       localStorage.setItem(LOCAL_STORAGE_KEYS.TELEGRAM, JSON.stringify(updated));
     } catch (e) {}
 
+    try {
+      const res = await fetch('/api/telegram/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      });
+      const data = await res.json();
+      if (data.success && data.config) {
+        setTelegramConfig(data.config);
+        try {
+          localStorage.setItem(LOCAL_STORAGE_KEYS.TELEGRAM, JSON.stringify(data.config));
+        } catch (e) {}
+      }
+    } catch (err) {
+      console.warn('[Telegram] Erro ao sincronizar config com backend:', err);
+    }
+
     if (user) {
       try {
         const settingsRef = doc(db, 'users', user.uid, 'settings', 'telegram');
@@ -455,20 +571,35 @@ export function useFirestoreFinance() {
       } catch (err) {
         console.warn('Erro ao salvar config telegram no Firestore:', err);
       }
+    }
+  };
 
-      // Write chat index for webhook lookup
-      if (updated.chatId && updated.botToken) {
-        try {
-          const indexRef = doc(db, 'telegram_chat_index', updated.chatId);
-          await setDoc(indexRef, {
-            userId: user.uid,
-            botToken: updated.botToken,
-            enabled: updated.enabled ?? true,
-            updatedAt: new Date().toISOString(),
-          });
-        } catch (err) {
-          console.warn('Erro ao atualizar índice do Telegram:', err);
-        }
+  const updateGoogleDriveConfig = async (newConfig: Partial<GoogleDriveSyncConfig>) => {
+    const merged: GoogleDriveSyncConfig = {
+      ...googleDriveConfig,
+      ...newConfig,
+      cardFolderNames:
+        newConfig.cardFolderNames !== undefined
+          ? { ...(googleDriveConfig.cardFolderNames || {}), ...newConfig.cardFolderNames }
+          : googleDriveConfig.cardFolderNames || {},
+      lastPushByCard:
+        newConfig.lastPushByCard !== undefined
+          ? { ...(googleDriveConfig.lastPushByCard || {}), ...newConfig.lastPushByCard }
+          : googleDriveConfig.lastPushByCard || {},
+    };
+    setGoogleDriveConfig(merged);
+    try {
+      localStorage.setItem(LOCAL_STORAGE_KEYS.GOOGLE_DRIVE, JSON.stringify(merged));
+    } catch {
+      // ignore
+    }
+
+    if (user) {
+      try {
+        const settingsRef = doc(db, 'users', user.uid, 'settings', 'googleDrive');
+        await setDoc(settingsRef, merged, { merge: true });
+      } catch (err) {
+        console.warn('Erro ao salvar config do Google Drive no Firestore:', err);
       }
     }
   };
@@ -1439,8 +1570,9 @@ export function useFirestoreFinance() {
     marketItems,
     marketSearches,
     telegramConfig,
-    telegramLogs,
     updateTelegramConfig,
+    googleDriveConfig,
+    updateGoogleDriveConfig,
 
     isLoading,
     isSyncing,

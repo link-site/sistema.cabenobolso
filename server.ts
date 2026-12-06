@@ -830,6 +830,11 @@ Retorne ESTRITAMENTE em formato JSON com o schema:
   function sanitizeBotToken(raw: any): string {
     if (!raw || typeof raw !== 'string') return '';
     let t = raw.trim();
+    // Se o texto contiver um token padrão do Telegram em qualquer lugar, extrai diretamente!
+    const tokenMatch = t.match(/(\d{8,13}:[A-Za-z0-9_-]{30,})/);
+    if (tokenMatch) {
+      return tokenMatch[1].trim();
+    }
     // Remove aspas envolventes se o usuário colou com aspas
     t = t.replace(/^["'`]|["'`]$/g, '').trim();
     // Remove prefixos comuns como "token:", "bot token:", "Token = "
@@ -1302,7 +1307,13 @@ Retorne ESTRITAMENTE em formato JSON com o schema:
         serverTelegramConfig.botUsername = data.result.username;
         serverTelegramConfig.botFirstName = data.result.first_name;
         serverTelegramConfig.lastConnectedAt = new Date().toISOString();
+        serverTelegramConfig.enabled = true;
         saveConfigToDisk();
+
+        // Se o polling não estiver ativo, inicia o polling agora para responder mensagens imediatamente
+        if (!isPollingActive) {
+          startTelegramPolling();
+        }
 
         return res.json({
           success: true,
@@ -1356,105 +1367,115 @@ Retorne ESTRITAMENTE em formato JSON com o schema:
         });
       }
 
-      // 2. Se polling está ativo, pausa momentaneamente para permitir getUpdates sem conflito 409
-      const wasPolling = isPollingActive;
-      if (wasPolling) {
-        stopTelegramPolling();
-        await new Promise((resolve) => setTimeout(resolve, 350));
-      }
-
-      try {
-        // Tenta remover webhook pré-existente caso haja algum conflito
-        try {
-          await fetch(`https://api.telegram.org/bot${token}/deleteWebhook?drop_pending_updates=false`);
-        } catch {
-          // ignore
-        }
-
-        const response = await fetch(`https://api.telegram.org/bot${token}/getUpdates?limit=50`);
-        const resText = await response.text();
-        let data: any = {};
-        try {
-          data = JSON.parse(resText);
-        } catch {
-          data = {};
-        }
-
-        if (data.ok && Array.isArray(data.result) && data.result.length > 0) {
-          const updates = data.result;
-          // Procura a mensagem mais recente enviada ao bot
-          for (let i = updates.length - 1; i >= 0; i--) {
-            const u = updates[i];
-            const chat = u.message?.chat || u.callback_query?.message?.chat;
-            const from = u.message?.from || u.callback_query?.from;
-
-            if (chat && chat.id) {
-              const userName = [from?.first_name, from?.last_name].filter(Boolean).join(' ') || from?.username || 'Usuário';
-              const chatIdStr = String(chat.id);
-
+      // 2. Se já tínhamos mensagens recebidas salvas nos logs do bot:
+      if (Array.isArray(serverTelegramLogs) && serverTelegramLogs.length > 0) {
+        for (const log of serverTelegramLogs) {
+          if (log.type === 'in' && log.from && !log.from.includes('Simulador') && !log.from.includes('Navegador')) {
+            const match = log.from.match(/\((-?\d+)\)/);
+            if (match && match[1]) {
+              const detectedChatId = match[1];
+              const sender = log.from.replace(/\s*\(-?\d+\)/, '').trim() || 'Usuário';
               latestDetectedChat = {
-                chatId: chatIdStr,
-                name: userName,
-                username: from?.username || chat.username,
-                lastMessage: u.message?.text || u.callback_query?.data || '',
-                timestamp: new Date().toISOString(),
+                chatId: detectedChatId,
+                name: sender,
+                lastMessage: log.message,
+                timestamp: log.timestamp,
               };
-
-              serverTelegramConfig.chatId = chatIdStr;
+              serverTelegramConfig.chatId = detectedChatId;
               saveConfigToDisk();
-
               return res.json({
                 success: true,
-                chatId: chatIdStr,
-                name: userName,
-                username: from?.username || chat.username,
-                lastMessage: u.message?.text || u.callback_query?.data || '',
+                chatId: detectedChatId,
+                name: sender,
+                lastMessage: log.message,
               });
             }
           }
         }
+      }
 
-        // Se já tínhamos um Chat ID previamente salvo na configuração:
-        if (serverTelegramConfig.chatId) {
-          return res.json({
-            success: true,
-            chatId: serverTelegramConfig.chatId,
-            name: serverTelegramConfig.botFirstName || 'Usuário',
-            username: serverTelegramConfig.botUsername,
-            lastMessage: 'Recuperado das configurações salvas',
-          });
-        }
-
-        // Se getUpdates deu erro (por ex: token inválido ou outro conflito)
-        if (!data.ok) {
-          const desc = String(data.description || '');
-          if (desc.toLowerCase().includes('conflict')) {
-            return res.status(409).json({
-              success: false,
-              error: 'O serviço de atendimento está em escuta. Abra o Telegram, envie uma mensagem (ex: /start ou "Oi") para o seu bot e clique em "Detectar meu Chat ID" novamente.',
-            });
-          }
-          if (desc.toLowerCase().includes('unauthorized')) {
-            return res.status(401).json({
-              success: false,
-              error: 'Token não autorizado pelo Telegram. Verifique se o Token do Bot está correto no campo acima.',
-            });
-          }
-          return res.status(400).json({
-            success: false,
-            error: desc || 'Falha ao buscar atualizações no Telegram.',
-          });
-        }
-
-        return res.status(404).json({
-          success: false,
-          error: 'Nenhuma mensagem recebida ainda no Telegram. Abra o Telegram, pesquise pelo seu bot, clique em "Iniciar" ou envie uma mensagem (ex: /start ou "Olá"), e depois clique em "Detectar meu Chat ID" novamente.',
+      // 3. Se já tínhamos um Chat ID previamente salvo na configuração:
+      if (serverTelegramConfig.chatId && serverTelegramConfig.chatId.trim()) {
+        return res.json({
+          success: true,
+          chatId: serverTelegramConfig.chatId.trim(),
+          name: serverTelegramConfig.botFirstName || 'Usuário',
+          username: serverTelegramConfig.botUsername,
+          lastMessage: 'Recuperado das configurações salvas',
         });
-      } finally {
-        if (wasPolling && serverTelegramConfig.enabled && serverTelegramConfig.botToken) {
-          startTelegramPolling();
+      }
+
+      // 4. Se o polling está ativo no servidor, não interrompemos para evitar conflito 409 com Telegram.
+      // Em vez disso, aguardamos até 3.5 segundos caso o usuário envie a mensagem agora:
+      if (isPollingActive) {
+        for (let i = 0; i < 7; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          if (latestDetectedChat && latestDetectedChat.chatId) {
+            return res.json({
+              success: true,
+              chatId: latestDetectedChat.chatId,
+              name: latestDetectedChat.name,
+              username: latestDetectedChat.username,
+              lastMessage: latestDetectedChat.lastMessage,
+            });
+          }
         }
       }
+
+      // 5. Se polling NÃO está ativo, consulta getUpdates de forma rápida (timeout=0) sem conflito
+      if (!isPollingActive) {
+        try {
+          const response = await fetch(`https://api.telegram.org/bot${token}/getUpdates?limit=25&timeout=0`);
+          const resText = await response.text();
+          let data: any = {};
+          try {
+            data = JSON.parse(resText);
+          } catch {
+            data = {};
+          }
+
+          if (data.ok && Array.isArray(data.result) && data.result.length > 0) {
+            for (let i = data.result.length - 1; i >= 0; i--) {
+              const u = data.result[i];
+              const chat = u.message?.chat || u.callback_query?.message?.chat;
+              const from = u.message?.from || u.callback_query?.from;
+
+              if (chat && chat.id) {
+                const userName = [from?.first_name, from?.last_name].filter(Boolean).join(' ') || from?.username || 'Usuário';
+                const chatIdStr = String(chat.id);
+
+                latestDetectedChat = {
+                  chatId: chatIdStr,
+                  name: userName,
+                  username: from?.username || chat.username,
+                  lastMessage: u.message?.text || u.callback_query?.data || '',
+                  timestamp: new Date().toISOString(),
+                };
+
+                serverTelegramConfig.chatId = chatIdStr;
+                saveConfigToDisk();
+
+                return res.json({
+                  success: true,
+                  chatId: chatIdStr,
+                  name: userName,
+                  username: from?.username || chat.username,
+                  lastMessage: u.message?.text || u.callback_query?.data || '',
+                });
+              }
+            }
+          }
+        } catch (e) {
+          console.warn('[Telegram] Falha ao consultar getUpdates:', e);
+        }
+      }
+
+      // 6. Nenhuma mensagem encontrada ainda: orienta o usuário de forma amigável
+      const botUsername = serverTelegramConfig.botUsername || 'seu bot';
+      return res.json({
+        success: false,
+        error: `Nenhuma mensagem recebida ainda no Telegram. Abra o aplicativo do Telegram, procure pelo seu bot (@${botUsername.replace(/^@/, '')}), envie "Oi" ou clique em "Iniciar" (/start) e clique aqui em "Detectar meu Chat ID" novamente!`,
+      });
     } catch (err: any) {
       console.error('[Telegram] Erro em detect-chat-id:', err);
       return res.status(500).json({
@@ -1470,7 +1491,11 @@ Retorne ESTRITAMENTE em formato JSON com o schema:
       const rawToken = req.body.botToken || serverTelegramConfig.botToken || '';
       const token = sanitizeBotToken(rawToken);
       const rawChat = (req.body.chatId || serverTelegramConfig.chatId || '').trim();
-      const chatId = rawChat.replace(/^@/, '').trim();
+      let chatId = rawChat.replace(/^@/, '').trim();
+      const numMatch = chatId.match(/(-?\d{5,15})/);
+      if (numMatch) {
+        chatId = numMatch[1];
+      }
 
       if (!token) {
         return res.status(400).json({

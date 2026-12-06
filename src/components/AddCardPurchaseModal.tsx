@@ -19,8 +19,21 @@ import {
   ArrowRight,
   AlertCircle,
   FileImage,
+  Tag,
+  HardDrive,
+  FolderOpen,
+  ExternalLink,
+  RefreshCw,
+  Download,
+  Settings,
 } from 'lucide-react';
-import { CreditCard } from '../types';
+import {
+  CreditCard,
+  CardPurchase,
+  GoogleDriveSyncConfig,
+  DEFAULT_GOOGLE_DRIVE_FOLDER_URL,
+} from '../types';
+import { useAuth } from '../context/AuthContext';
 import {
   formatCurrency,
   MONTH_NAMES,
@@ -28,6 +41,77 @@ import {
   buildClampedDate,
   calculateBillingCycle,
 } from '../utils/formatters';
+import {
+  DriveApiDisabledError,
+  DriveAuthExpiredError,
+  DriveFileItem,
+  downloadDriveFileAsBlob,
+  extractDriveFolderId,
+  getCurrentCalendarMonthYear,
+  getSafeDriveFolderUrl,
+  inspectCardMonthFolder,
+  listImagesInFolder,
+} from '../utils/googleDriveSync';
+import {
+  DuplicateMatch,
+  detectBatchDuplicates,
+  findDuplicateCardPurchase,
+} from '../utils/purchaseDuplicates';
+import { GoogleSignInDriveButton } from './GoogleSignInDriveButton';
+
+const PURCHASE_CATEGORY_TAGS = [
+  'Alimentação',
+  'Mercado',
+  'Farmácia',
+  'Transporte',
+  'Combustível',
+  'Assinaturas',
+  'Lazer',
+  'Casa',
+  'Roupas',
+  'Eletrônicos',
+  'Saúde',
+  'Educação',
+  'Outros',
+] as const;
+
+const CATEGORY_ALIASES: Record<string, (typeof PURCHASE_CATEGORY_TAGS)[number]> = {
+  supermercado: 'Mercado',
+  atacado: 'Mercado',
+  restaurante: 'Alimentação',
+  delivery: 'Alimentação',
+  lanchonete: 'Alimentação',
+  drogaria: 'Farmácia',
+  gasolina: 'Combustível',
+  posto: 'Combustível',
+  streaming: 'Assinaturas',
+  moradia: 'Casa',
+  vestuario: 'Roupas',
+  moda: 'Roupas',
+  tecnologia: 'Eletrônicos',
+};
+
+const normalizeCategoryTag = (raw?: string): string => {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'cartão de crédito' || trimmed.toLowerCase() === 'cartao de credito') {
+    return '';
+  }
+  const key = trimmed
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  const exact = PURCHASE_CATEGORY_TAGS.find(
+    (tag) =>
+      tag
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '') === key
+  );
+  if (exact) return exact;
+  if (CATEGORY_ALIASES[key]) return CATEGORY_ALIASES[key];
+  return trimmed;
+};
 
 interface ScannedItem {
   id: string;
@@ -39,12 +123,14 @@ interface ScannedItem {
   category: string;
   notes: string;
   selected: boolean;
+  duplicateMatch?: DuplicateMatch | null;
 }
 
 interface AddCardPurchaseModalProps {
   isOpen: boolean;
   onClose: () => void;
   card: CreditCard;
+  existingPurchases?: CardPurchase[];
   onAddPurchase: (params: {
     cardId: string;
     name: string;
@@ -57,15 +143,32 @@ interface AddCardPurchaseModalProps {
     category?: string;
     notes?: string;
   }) => void;
+  initialImageFile?: File | null;
+  initialShowDrivePicker?: boolean;
+  googleDriveConfig?: GoogleDriveSyncConfig;
+  onUpdateGoogleDriveConfig?: (updated: Partial<GoogleDriveSyncConfig>) => Promise<void>;
 }
 
 export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
   isOpen,
   onClose,
   card,
+  existingPurchases = [],
   onAddPurchase,
+  initialImageFile = null,
+  initialShowDrivePicker = false,
+  googleDriveConfig,
+  onUpdateGoogleDriveConfig,
 }) => {
+  const {
+    user,
+    googleAccessToken,
+    isConnectingDrive,
+    connectGoogleDrive,
+    clearGoogleAccessToken,
+  } = useAuth();
   const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
+  const currentCal = useMemo(() => getCurrentCalendarMonthYear(), []);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastSelectedFileRef = useRef<File | null>(null);
 
@@ -82,7 +185,7 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
   const [startMonth, setStartMonth] = useState<number>(new Date().getMonth());
   const [startYear, setStartYear] = useState<number>(2026);
   const [notes, setNotes] = useState('');
-  const [category, setCategory] = useState('Cartão de crédito');
+  const [category, setCategory] = useState('');
 
   // OCR / Image scan state
   const [isScanning, setIsScanning] = useState(false);
@@ -91,6 +194,31 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
   const [scanSuccessMsg, setScanSuccessMsg] = useState('');
   const [scannedItems, setScannedItems] = useState<ScannedItem[] | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+
+  // Google Drive inline print picker state
+  const [showDrivePicker, setShowDrivePicker] = useState(false);
+  const [showDriveSettings, setShowDriveSettings] = useState(false);
+  const [driveYear, setDriveYear] = useState<number>(currentCal.year);
+  const [driveMonth, setDriveMonth] = useState<number>(currentCal.month);
+  const [driveFolderUrlInput, setDriveFolderUrlInput] = useState<string>(
+    googleDriveConfig?.rootFolderUrl || DEFAULT_GOOGLE_DRIVE_FOLDER_URL
+  );
+  const [driveCardFolderInput, setDriveCardFolderInput] = useState<string>(
+    googleDriveConfig?.cardFolderNames?.[card.id] || card.name
+  );
+  const [driveSettingsSaved, setDriveSettingsSaved] = useState(false);
+  const [isListingDriveImages, setIsListingDriveImages] = useState(false);
+  const [driveImages, setDriveImages] = useState<DriveFileItem[] | null>(null);
+  const [driveImagesPath, setDriveImagesPath] = useState('');
+  const [driveMissingInfo, setDriveMissingInfo] = useState<{
+    level: 'card' | 'year' | 'month';
+    folders: DriveFileItem[];
+  } | null>(null);
+  const [driveNeedsConsent, setDriveNeedsConsent] = useState(false);
+  const [driveError, setDriveError] = useState('');
+  const [driveEnableApiUrl, setDriveEnableApiUrl] = useState<string | null>(null);
+  const [downloadingDriveId, setDownloadingDriveId] = useState<string | null>(null);
+  const isFetchingDriveRef = useRef(false);
 
   // Error feedback
   const [errorMsg, setErrorMsg] = useState('');
@@ -119,13 +247,267 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
       setStartYear(billingYear);
       setStartMonth(billingMonth);
       setNotes('');
+      setCategory('');
       setErrorMsg('');
       setScanError('');
       setScanSuccessMsg('');
       setScannedItems(null);
       setIsScanning(false);
+      setShowDrivePicker(Boolean(initialShowDrivePicker));
+      setShowDriveSettings(false);
+      setDriveYear(currentCal.year);
+      setDriveMonth(currentCal.month);
+      setDriveFolderUrlInput(googleDriveConfig?.rootFolderUrl || DEFAULT_GOOGLE_DRIVE_FOLDER_URL);
+      setDriveCardFolderInput(googleDriveConfig?.cardFolderNames?.[card.id] || card.name);
+      setDriveSettingsSaved(false);
+      setDriveImages(null);
+      setDriveImagesPath('');
+      setDriveMissingInfo(null);
+      setDriveNeedsConsent(false);
+      setDriveError('');
+      setDriveEnableApiUrl(null);
+      setDownloadingDriveId(null);
+      isFetchingDriveRef.current = false;
     }
-  }, [isOpen, card.closingDay]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, card.id, card.closingDay, initialShowDrivePicker]);
+
+  const effectiveDriveUrl =
+    googleDriveConfig?.rootFolderUrl || driveFolderUrlInput || DEFAULT_GOOGLE_DRIVE_FOLDER_URL;
+  const effectiveDriveFolderId = useMemo(
+    () => extractDriveFolderId(effectiveDriveUrl),
+    [effectiveDriveUrl]
+  );
+  const effectiveCardFolderLabel = (
+    googleDriveConfig?.cardFolderNames?.[card.id] ||
+    driveCardFolderInput ||
+    card.name
+  ).trim();
+
+  const fetchDrivePrints = async (
+    tokenOverride?: string,
+    yearOverride?: number,
+    monthOverride?: number,
+    rootUrlOverride?: string,
+    cardFolderOverride?: string
+  ) => {
+    if (isFetchingDriveRef.current) return;
+    const token = tokenOverride || googleAccessToken;
+    const yr = yearOverride ?? driveYear;
+    const mo = monthOverride ?? driveMonth;
+    const folderIdToUse = rootUrlOverride
+      ? extractDriveFolderId(rootUrlOverride)
+      : effectiveDriveFolderId;
+    const cardLabelToUse = (cardFolderOverride ?? effectiveCardFolderLabel).trim();
+
+    setDriveError('');
+    setDriveEnableApiUrl(null);
+    setDriveMissingInfo(null);
+
+    if (!token) {
+      setDriveError('Conecte sua conta do Google Drive para listar os prints.');
+      return;
+    }
+    if (!folderIdToUse) {
+      setDriveError('Link da pasta do Google Drive inválido. Ajuste nas configurações ao lado.');
+      return;
+    }
+
+    isFetchingDriveRef.current = true;
+    setIsListingDriveImages(true);
+    try {
+      const inspection = await inspectCardMonthFolder(
+        token,
+        folderIdToUse,
+        cardLabelToUse,
+        yr,
+        mo
+      );
+      setDriveImagesPath(inspection.displayPath);
+
+      if (!inspection.exists || !inspection.folderId) {
+        setDriveImages([]);
+        if (inspection.missingLevel) {
+          setDriveMissingInfo({
+            level: inspection.missingLevel,
+            folders: inspection.availableSubfolders || [],
+          });
+        }
+        return;
+      }
+
+      const imgs = await listImagesInFolder(token, inspection.folderId);
+      setDriveImages(imgs);
+      setDriveNeedsConsent(false);
+    } catch (err: any) {
+      if (err instanceof DriveApiDisabledError) {
+        setDriveEnableApiUrl(err.enableUrl);
+      } else if (err instanceof DriveAuthExpiredError) {
+        clearGoogleAccessToken();
+        if (err.needsConsent) {
+          setDriveNeedsConsent(true);
+        }
+      }
+      setDriveError(err?.message || 'Erro ao buscar prints na pasta do Google Drive.');
+    } finally {
+      isFetchingDriveRef.current = false;
+      setIsListingDriveImages(false);
+    }
+  };
+
+  const handleOpenSpecificDriveFolder = async (folder: DriveFileItem) => {
+    if (!googleAccessToken || !driveMissingInfo) return;
+
+    if (driveMissingInfo.level === 'card') {
+      setDriveCardFolderInput(folder.name);
+      if (onUpdateGoogleDriveConfig) {
+        await onUpdateGoogleDriveConfig({
+          rootFolderUrl: effectiveDriveUrl,
+          cardFolderNames: {
+            ...(googleDriveConfig?.cardFolderNames || {}),
+            [card.id]: folder.name,
+          },
+        });
+      }
+      await fetchDrivePrints(googleAccessToken, driveYear, driveMonth, effectiveDriveUrl, folder.name);
+      return;
+    }
+
+    if (driveMissingInfo.level === 'year') {
+      const parsedYear = parseInt(folder.name.replace(/\D/g, ''), 10);
+      if (!isNaN(parsedYear) && parsedYear >= 2020 && parsedYear <= 2035) {
+        setDriveYear(parsedYear);
+        await fetchDrivePrints(googleAccessToken, parsedYear, driveMonth);
+        return;
+      }
+    }
+
+    // Direct open month folder (or non-numeric folder)
+    if (isFetchingDriveRef.current) return;
+    isFetchingDriveRef.current = true;
+    setIsListingDriveImages(true);
+    setDriveError('');
+    try {
+      const imgs = await listImagesInFolder(googleAccessToken, folder.id);
+      setDriveImages(imgs);
+      setDriveImagesPath(`${effectiveCardFolderLabel} / ${driveYear} / ${folder.name}`);
+      setDriveMissingInfo(null);
+    } catch (err: any) {
+      if (err instanceof DriveAuthExpiredError) {
+        clearGoogleAccessToken();
+        if (err.needsConsent) setDriveNeedsConsent(true);
+      }
+      setDriveError(err?.message || 'Erro ao listar imagens da pasta selecionada.');
+    } finally {
+      isFetchingDriveRef.current = false;
+      setIsListingDriveImages(false);
+    }
+  };
+
+  const handleConnectDriveAndList = async () => {
+    setDriveError('');
+    try {
+      const token = await connectGoogleDrive(driveNeedsConsent);
+      if (token) {
+        setDriveNeedsConsent(false);
+        await fetchDrivePrints(token, driveYear, driveMonth);
+      }
+    } catch (err: any) {
+      if (err?.code === 'auth/popup-closed-by-user') {
+        setDriveError('Conexão cancelada antes de concluir. Tente clicar em "Buscar Prints" novamente.');
+      } else if (err?.code === 'auth/popup-blocked') {
+        setDriveError('O navegador bloqueou a janela do Google. Permita pop-ups para este site e tente novamente.');
+      } else if (err?.code === 'auth/unauthorized-domain') {
+        setDriveError('Domínio não autorizado no login Google. Abra o app pelo link principal ou adicione o domínio no Firebase.');
+      } else {
+        setDriveError(err?.message || 'Não foi possível conectar ao Google Drive.');
+      }
+    }
+  };
+
+  const handleSearchPrintsClick = async () => {
+    if (!googleAccessToken) {
+      await handleConnectDriveAndList();
+      return;
+    }
+    await fetchDrivePrints();
+  };
+
+  const handleReadDriveImage = async (item: DriveFileItem) => {
+    if (!googleAccessToken) {
+      setDriveError('Sua sessão do Drive expirou. Clique em "Buscar Prints" para conectar novamente.');
+      return;
+    }
+    setDownloadingDriveId(item.id);
+    setDriveError('');
+    try {
+      const blob = await downloadDriveFileAsBlob(googleAccessToken, item.id);
+      const file = new File([blob], item.name, { type: item.mimeType || 'image/jpeg' });
+      setShowDrivePicker(false);
+      await handleImageFile(file);
+    } catch (err: any) {
+      if (err instanceof DriveAuthExpiredError) {
+        clearGoogleAccessToken();
+        if (err.needsConsent) setDriveNeedsConsent(true);
+      }
+      setDriveError(err?.message || 'Não foi possível baixar o print do Drive.');
+    } finally {
+      setDownloadingDriveId(null);
+    }
+  };
+
+  const handleSaveDriveFolderSettings = async () => {
+    setDriveError('');
+    const parsedId = extractDriveFolderId(driveFolderUrlInput);
+    if (!parsedId) {
+      setDriveError('Link do Google Drive inválido. Cole o endereço completo da pasta.');
+      return;
+    }
+    const cleanUrl = driveFolderUrlInput.trim();
+    const cleanCardFolder = driveCardFolderInput.trim() || card.name;
+    if (onUpdateGoogleDriveConfig) {
+      await onUpdateGoogleDriveConfig({
+        rootFolderUrl: cleanUrl,
+        cardFolderNames: {
+          ...(googleDriveConfig?.cardFolderNames || {}),
+          [card.id]: cleanCardFolder,
+        },
+      });
+    }
+    setDriveSettingsSaved(true);
+    setDriveImages(null);
+    setDriveMissingInfo(null);
+    setTimeout(() => setDriveSettingsSaved(false), 2500);
+    if (googleAccessToken) {
+      await fetchDrivePrints(googleAccessToken, driveYear, driveMonth, cleanUrl, cleanCardFolder);
+    }
+  };
+
+  // Auto-load Drive prints when opening the picker if already connected
+  useEffect(() => {
+    if (
+      isOpen &&
+      showDrivePicker &&
+      googleAccessToken &&
+      driveImages === null &&
+      !isFetchingDriveRef.current &&
+      !driveError
+    ) {
+      fetchDrivePrints(googleAccessToken, driveYear, driveMonth);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, showDrivePicker]);
+
+  // Auto-scan screenshot when imported from Google Drive folder
+  useEffect(() => {
+    if (isOpen && initialImageFile) {
+      const timer = setTimeout(() => {
+        handleImageFile(initialImageFile);
+      }, 80);
+      return () => clearTimeout(timer);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, initialImageFile]);
 
   // Safe installment count and current installment
   const count = Math.max(1, Math.min(48, installmentCount));
@@ -391,7 +773,7 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
           handlePurchaseDateChange(single.date);
         }
         if (single.category) {
-          setCategory(single.category);
+          setCategory(normalizeCategoryTag(single.category));
         }
         if (single.notes) {
           setNotes(single.notes);
@@ -405,20 +787,46 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
         setScanSuccessMsg(`Compra "${single.name}" lida com sucesso! ${instStatusMsg}`);
         setScannedItems(null);
       } else {
-        // Múltiplas compras encontradas: abre visualizador para seleção
-        const items: ScannedItem[] = purchases.map((p: any, idx: number) => ({
+        // Múltiplas compras encontradas: detecta duplicidades automaticamente e já desmarca itens repetidos
+        const baseItems = purchases.map((p: any, idx: number) => ({
           id: `scan-${idx}-${Date.now()}`,
           name: p.name,
           amount: p.amount,
           date: p.date || todayStr,
           installmentCount: p.installmentCount || 1,
           currentInstallment: p.currentInstallment || 1,
-          category: p.category || 'Cartão de crédito',
+          category: normalizeCategoryTag(p.category),
           notes: p.notes || '',
-          selected: true,
         }));
+
+        const dupMatches = detectBatchDuplicates(
+          baseItems.map((it) => ({
+            name: it.name,
+            amount: it.amount,
+            date: it.date,
+            installmentCount: it.installmentCount,
+            currentInstallment: it.currentInstallment,
+          })),
+          existingPurchases,
+          card.id,
+          card.closingDay || 1
+        );
+
+        const items: ScannedItem[] = baseItems.map((it, idx) => ({
+          ...it,
+          duplicateMatch: dupMatches[idx],
+          selected: !dupMatches[idx],
+        }));
+
+        const dupCount = items.filter((i) => i.duplicateMatch).length;
         setScannedItems(items);
-        setScanSuccessMsg(`Identificadas ${items.length} compras no print! Selecione quais deseja adicionar.`);
+        setScanSuccessMsg(
+          dupCount > 0
+            ? `Identificadas ${items.length} compras no print (${dupCount} já ${
+                dupCount === 1 ? 'cadastrada foi desmarcada' : 'cadastradas foram desmarcadas'
+              } automaticamente).`
+            : `Identificadas ${items.length} compras no print! Selecione quais deseja adicionar.`
+        );
       }
     } catch (err: any) {
       clearTimeout(timeoutId);
@@ -446,12 +854,66 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
     );
   };
 
-  // Toggle all selection
+  // Toggle selection (smart: offers selecting only new non-duplicate items when duplicates exist)
   const toggleAllSelection = () => {
     if (!scannedItems) return;
+    const hasDuplicates = scannedItems.some((item) => item.duplicateMatch);
+    const hasNewItems = scannedItems.some((item) => !item.duplicateMatch);
     const allSelected = scannedItems.every((item) => item.selected);
+    const onlyNewSelected =
+      hasDuplicates &&
+      hasNewItems &&
+      scannedItems.every((item) => item.selected === !item.duplicateMatch);
+
+    if (allSelected) {
+      setScannedItems((prev) => (prev ? prev.map((item) => ({ ...item, selected: false })) : null));
+    } else if (hasDuplicates && hasNewItems && !onlyNewSelected) {
+      setScannedItems((prev) =>
+        prev ? prev.map((item) => ({ ...item, selected: !item.duplicateMatch })) : null
+      );
+    } else {
+      setScannedItems((prev) => (prev ? prev.map((item) => ({ ...item, selected: true })) : null));
+    }
+  };
+
+  // Live duplicate check for manual form / single-item OCR scan
+  const manualDuplicateMatch = useMemo(() => {
+    if (!isOpen || !name.trim() || unitInstallmentAmount <= 0 || existingPurchases.length === 0) {
+      return null;
+    }
+    return findDuplicateCardPurchase(
+      {
+        name: name.trim(),
+        amount: unitInstallmentAmount,
+        date: purchaseDate || todayStr,
+        installmentCount: count,
+        currentInstallment: currentInst,
+        billingYear: startYear,
+        billingMonth: startMonth,
+      },
+      existingPurchases,
+      card.id,
+      card.closingDay || 1
+    );
+  }, [
+    isOpen,
+    name,
+    unitInstallmentAmount,
+    purchaseDate,
+    todayStr,
+    count,
+    currentInst,
+    startYear,
+    startMonth,
+    existingPurchases,
+    card.id,
+    card.closingDay,
+  ]);
+
+  // Atualizar categoria de um item escaneado
+  const updateScannedItemCategory = (id: string, nextCategory: string) => {
     setScannedItems((prev) =>
-      prev ? prev.map((item) => ({ ...item, selected: !allSelected })) : null
+      prev ? prev.map((item) => (item.id === id ? { ...item, category: nextCategory } : item)) : null
     );
   };
 
@@ -465,9 +927,7 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
     if (item.date) {
       handlePurchaseDateChange(item.date);
     }
-    if (item.category) {
-      setCategory(item.category);
-    }
+    setCategory(normalizeCategoryTag(item.category));
     if (item.notes) {
       setNotes(item.notes);
     }
@@ -617,7 +1077,7 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
                 : 'border-zinc-800 bg-[#14141a] hover:border-zinc-700'
             }`}
           >
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="flex flex-col gap-3">
               <div className="flex items-center gap-3 text-left">
                 <div className="w-10 h-10 rounded-xl bg-[#00ff7f]/15 border border-[#00ff7f]/30 flex items-center justify-center text-[#00ff7f] shrink-0">
                   {isScanning ? (
@@ -626,7 +1086,7 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
                     <Sparkles className="w-5 h-5" />
                   )}
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-bold text-white">
                       Importar por Print do Cartão
@@ -636,31 +1096,329 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
                     </span>
                   </div>
                   <p className="text-[11px] text-zinc-400">
-                    Envie o print do extrato (ex: Atacadão, Nubank). O sistema extrai nome, valor, data e parcelas.
+                    Envie do dispositivo ou pegue direto da sua pasta do Google Drive. O sistema extrai nome, valor, data e parcelas.
                   </p>
                 </div>
               </div>
 
-              <button
-                id="btn-upload-print-cartao"
-                type="button"
-                disabled={isScanning}
-                onClick={() => fileInputRef.current?.click()}
-                className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-white text-xs font-bold transition-all shadow hover:border-[#00ff7f]/50 disabled:opacity-50 shrink-0"
-              >
-                {isScanning ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin text-[#00ff7f]" />
-                    <span>Lendo print...</span>
-                  </>
-                ) : (
-                  <>
-                    <Camera className="w-4 h-4 text-[#00ff7f]" />
-                    <span>Enviar Foto / Print</span>
-                  </>
-                )}
-              </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  id="btn-upload-print-cartao"
+                  type="button"
+                  disabled={isScanning}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-white text-xs font-bold transition-all shadow hover:border-[#00ff7f]/50 disabled:opacity-50 cursor-pointer"
+                >
+                  {isScanning ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin text-[#00ff7f]" />
+                      <span>Lendo print...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Camera className="w-4 h-4 text-[#00ff7f]" />
+                      <span>Enviar Foto / Print</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  id="btn-pegar-print-drive"
+                  type="button"
+                  disabled={isScanning}
+                  onClick={() => {
+                    setShowDrivePicker((prev) => !prev);
+                    setDriveError('');
+                  }}
+                  className={`flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border text-xs font-bold transition-all shadow disabled:opacity-50 cursor-pointer ${
+                    showDrivePicker
+                      ? 'bg-[#00ff7f]/15 border-[#00ff7f] text-[#00ff7f]'
+                      : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-white hover:border-[#00ff7f]/50'
+                  }`}
+                >
+                  <HardDrive className="w-4 h-4 text-[#00ff7f]" />
+                  <span>{showDrivePicker ? 'Ocultar Google Drive' : 'Pegar do Google Drive'}</span>
+                </button>
+              </div>
             </div>
+
+            {/* Inline Google Drive Print Picker */}
+            {showDrivePicker && !isScanning && (
+              <div className="mt-3 pt-3 border-t border-zinc-800 space-y-3 animate-fadeIn">
+                {/* Connection & Folder bar */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-xl bg-[#0d0d12] border border-zinc-800">
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-bold text-white truncate">
+                      {googleAccessToken
+                        ? `Drive conectado${user?.email ? ` • ${user.email}` : ''}`
+                        : 'Conecte sua conta Google para buscar os prints'}
+                    </p>
+                    <p className="text-[10px] text-zinc-400 font-mono truncate">
+                      {effectiveCardFolderLabel} / {driveYear} / {MONTH_NAMES[driveMonth]}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                    {effectiveDriveFolderId && (
+                      <a
+                        href={getSafeDriveFolderUrl(effectiveDriveFolderId)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700/70 text-[11px] text-zinc-200 font-semibold flex items-center gap-1 transition-colors"
+                        title="Abrir pasta no Google Drive"
+                      >
+                        <FolderOpen className="w-3 h-3 text-[#00ff7f]" />
+                        <span>Abrir Pasta</span>
+                        <ExternalLink className="w-2.5 h-2.5 text-zinc-400" />
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setShowDriveSettings((v) => !v)}
+                      className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+                        showDriveSettings
+                          ? 'bg-[#00ff7f]/15 border-[#00ff7f] text-[#00ff7f]'
+                          : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700/70 text-zinc-400 hover:text-white'
+                      }`}
+                      title="Configurar link ou nome da pasta"
+                      aria-label="Configurar pasta do Google Drive"
+                    >
+                      <Settings className="w-3.5 h-3.5" />
+                    </button>
+                    {!googleAccessToken && (
+                      <GoogleSignInDriveButton
+                        onClick={handleConnectDriveAndList}
+                        loading={isConnectingDrive}
+                        label="Conectar Google"
+                        compact
+                      />
+                    )}
+                  </div>
+                </div>
+
+                {/* Optional Folder Link & Card Folder Name Settings */}
+                {showDriveSettings && (
+                  <div className="p-3 rounded-xl bg-[#0d0d12] border border-zinc-800 space-y-2.5">
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-1">
+                        Link da pasta no Google Drive
+                      </label>
+                      <input
+                        type="url"
+                        value={driveFolderUrlInput}
+                        onChange={(e) => setDriveFolderUrlInput(e.target.value)}
+                        placeholder={DEFAULT_GOOGLE_DRIVE_FOLDER_URL}
+                        className="w-full bg-[#16161d] border border-zinc-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white font-mono focus:outline-none focus:border-[#00ff7f]"
+                      />
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-2 sm:items-end">
+                      <div className="flex-1">
+                        <label className="block text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-1">
+                          Subpasta deste cartão
+                        </label>
+                        <input
+                          type="text"
+                          value={driveCardFolderInput}
+                          onChange={(e) => setDriveCardFolderInput(e.target.value)}
+                          placeholder={card.name}
+                          className="w-full bg-[#16161d] border border-zinc-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white focus:outline-none focus:border-[#00ff7f]"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleSaveDriveFolderSettings}
+                        className="px-3 py-1.5 rounded-lg bg-[#00ff7f] hover:bg-[#10ef80] text-black text-[11px] font-extrabold uppercase tracking-wider cursor-pointer shrink-0"
+                      >
+                        {driveSettingsSaved ? 'Salvo!' : 'Salvar'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Month / Year selector & search */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  <select
+                    aria-label="Mês da pasta no Google Drive"
+                    value={driveMonth}
+                    onChange={(e) => {
+                      const nextMo = Number(e.target.value);
+                      setDriveMonth(nextMo);
+                      setDriveImages(null);
+                      if (googleAccessToken) {
+                        fetchDrivePrints(googleAccessToken, driveYear, nextMo);
+                      }
+                    }}
+                    className="bg-[#0d0d12] border border-zinc-700 rounded-xl px-2.5 py-2 text-xs text-white focus:outline-none focus:border-[#00ff7f]"
+                  >
+                    {MONTH_NAMES.map((m, idx) => (
+                      <option key={m} value={idx}>
+                        {String(idx + 1).padStart(2, '0')} - {m}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="Ano da pasta no Google Drive"
+                    value={driveYear}
+                    onChange={(e) => {
+                      const nextYr = Number(e.target.value);
+                      setDriveYear(nextYr);
+                      setDriveImages(null);
+                      if (googleAccessToken) {
+                        fetchDrivePrints(googleAccessToken, nextYr, driveMonth);
+                      }
+                    }}
+                    className="bg-[#0d0d12] border border-zinc-700 rounded-xl px-2.5 py-2 text-xs text-white focus:outline-none focus:border-[#00ff7f]"
+                  >
+                    {YEARS_UP_TO_2030.map((y) => (
+                      <option key={y} value={y}>
+                        {y}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    id="btn-buscar-prints-drive"
+                    type="button"
+                    disabled={isListingDriveImages || isConnectingDrive}
+                    onClick={handleSearchPrintsClick}
+                    className="col-span-2 sm:col-span-1 px-3 py-2 rounded-xl bg-[#00ff7f] hover:bg-[#10ef80] text-black text-xs font-extrabold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {isListingDriveImages || isConnectingDrive ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {isConnectingDrive
+                        ? 'Conectando...'
+                        : isListingDriveImages
+                        ? 'Buscando...'
+                        : 'Buscar Prints'}
+                    </span>
+                  </button>
+                </div>
+
+                {driveError && (
+                  <div className="p-2.5 rounded-xl bg-rose-950/50 border border-rose-500/40 text-[11px] text-rose-200 space-y-2">
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                      <span className="leading-relaxed">{driveError}</span>
+                    </div>
+                    {driveEnableApiUrl && (
+                      <div className="pl-5">
+                        <a
+                          href={driveEnableApiUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00ff7f] hover:bg-[#10ef80] text-black text-[11px] font-extrabold transition-colors"
+                        >
+                          <span>Ativar Google Drive API</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {driveImages !== null && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span className="font-mono truncate">
+                        {driveImagesPath} ({driveImages.length}{' '}
+                        {driveImages.length === 1 ? 'imagem' : 'imagens'})
+                      </span>
+                      {(driveYear !== currentCal.year || driveMonth !== currentCal.month) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDriveYear(currentCal.year);
+                            setDriveMonth(currentCal.month);
+                            if (googleAccessToken) {
+                              fetchDrivePrints(googleAccessToken, currentCal.year, currentCal.month);
+                            }
+                          }}
+                          className="text-[#00ff7f] hover:underline font-semibold shrink-0 ml-2 cursor-pointer"
+                        >
+                          Mês atual
+                        </button>
+                      )}
+                    </div>
+
+                    {driveImages.length === 0 ? (
+                      <div className="p-4 rounded-xl bg-[#0d0d12] border border-zinc-800 text-center space-y-2.5">
+                        <p className="text-[11px] text-zinc-400">
+                          {driveMissingInfo?.level === 'card'
+                            ? `Subpasta "${effectiveCardFolderLabel}" não encontrada no Drive.`
+                            : driveMissingInfo?.level === 'year'
+                            ? `Pasta do ano "${driveYear}" não encontrada dentro de "${effectiveCardFolderLabel}".`
+                            : driveMissingInfo?.level === 'month'
+                            ? `Pasta do mês "${MONTH_NAMES[driveMonth]}" não encontrada em ${driveYear}.`
+                            : 'Nenhum print encontrado nessa pasta do Google Drive.'}
+                        </p>
+                        {driveMissingInfo && driveMissingInfo.folders.length > 0 && (
+                          <div className="space-y-1.5">
+                            <p className="text-[10px] text-zinc-500">
+                              Pastas encontradas no Drive (clique para abrir):
+                            </p>
+                            <div className="flex flex-wrap items-center justify-center gap-1.5">
+                              {driveMissingInfo.folders.map((folder) => (
+                                <button
+                                  key={folder.id}
+                                  type="button"
+                                  onClick={() => handleOpenSpecificDriveFolder(folder)}
+                                  className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-[#00ff7f]/15 border border-zinc-700 hover:border-[#00ff7f] text-[11px] text-zinc-200 hover:text-[#00ff7f] font-medium flex items-center gap-1 transition-colors cursor-pointer"
+                                >
+                                  <FolderOpen className="w-3 h-3" />
+                                  <span>{folder.name}</span>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-zinc-800 border border-zinc-800 rounded-xl bg-[#0d0d12] max-h-44 overflow-y-auto">
+                        {driveImages.map((img) => (
+                          <div
+                            key={img.id}
+                            className="p-2.5 flex items-center justify-between gap-2"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <FileImage className="w-4 h-4 text-[#00ff7f] shrink-0" />
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-white truncate">
+                                  {img.name}
+                                </p>
+                                {img.modifiedTime && (
+                                  <p className="text-[10px] text-zinc-500">
+                                    {new Date(img.modifiedTime).toLocaleString('pt-BR')}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              disabled={downloadingDriveId === img.id}
+                              onClick={() => handleReadDriveImage(img)}
+                              className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-[#00ff7f] text-zinc-100 hover:text-black text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                            >
+                              {downloadingDriveId === img.id ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Download className="w-3 h-3" />
+                              )}
+                              <span>Ler Print</span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Scanning Progress */}
             {isScanning && (
@@ -720,11 +1478,43 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
                 <button
                   type="button"
                   onClick={toggleAllSelection}
-                  className="text-xs font-semibold text-[#00ff7f] hover:underline"
+                  className="text-xs font-semibold text-[#00ff7f] hover:underline cursor-pointer shrink-0"
                 >
-                  {scannedItems.every((i) => i.selected) ? 'Desmarcar Todas' : 'Marcar Todas'}
+                  {scannedItems.every((i) => i.selected)
+                    ? 'Desmarcar Todas'
+                    : scannedItems.some((i) => i.duplicateMatch) &&
+                      scannedItems.some((i) => !i.duplicateMatch) &&
+                      !scannedItems.every((i) => i.selected === !i.duplicateMatch)
+                    ? 'Marcar Apenas Novas'
+                    : 'Marcar Todas'}
                 </button>
               </div>
+
+              {/* Duplicate protection notice */}
+              {scannedItems.some((i) => i.duplicateMatch) && (() => {
+                const dupCount = scannedItems.filter((i) => i.duplicateMatch).length;
+                const newCount = scannedItems.length - dupCount;
+                return (
+                  <div className="mt-3 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      {newCount === 0 ? (
+                        <>
+                          <strong>Todas as {dupCount} compras</strong> deste print já estão lançadas neste cartão e foram desmarcadas automaticamente. Marque manualmente apenas se alguma for uma compra diferente.
+                        </>
+                      ) : (
+                        <>
+                          <strong>
+                            {dupCount} {dupCount === 1 ? 'compra já lançada' : 'compras já lançadas'}
+                          </strong>{' '}
+                          {dupCount === 1 ? 'foi desmarcada' : 'foram desmarcadas'} automaticamente para evitar duplicidade ({newCount}{' '}
+                          {newCount === 1 ? 'nova marcada' : 'novas marcadas'}). Você pode remarcar se for uma compra diferente.
+                        </>
+                      )}
+                    </span>
+                  </div>
+                );
+              })()}
 
               {/* List of Scanned Purchases */}
               <div className="mt-3 max-h-60 overflow-y-auto space-y-2 pr-1 divide-y divide-zinc-800/60">
@@ -732,14 +1522,20 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
                   <div
                     key={item.id}
                     className={`pt-2 first:pt-0 flex items-center justify-between gap-3 p-2.5 rounded-xl transition-colors ${
-                      item.selected ? 'bg-zinc-900/90 border border-zinc-800' : 'opacity-60'
+                      item.duplicateMatch && !item.selected
+                        ? 'bg-amber-950/20 border border-amber-500/25 opacity-75'
+                        : item.duplicateMatch && item.selected
+                        ? 'bg-amber-950/35 border border-amber-500/50'
+                        : item.selected
+                        ? 'bg-zinc-900/90 border border-zinc-800'
+                        : 'opacity-60'
                     }`}
                   >
                     <div className="flex items-center gap-3 overflow-hidden">
                       <button
                         type="button"
                         onClick={() => toggleItemSelection(item.id)}
-                        className="text-zinc-400 hover:text-white"
+                        className="text-zinc-400 hover:text-white cursor-pointer"
                       >
                         {item.selected ? (
                           <CheckSquare className="w-4 h-4 text-[#00ff7f]" />
@@ -749,10 +1545,20 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
                       </button>
 
                       <div className="min-w-0">
-                        <span className="text-xs font-bold text-white block truncate">
-                          {item.name}
-                        </span>
-                        <div className="flex items-center gap-2 text-[11px] text-zinc-400 mt-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-bold text-white truncate">
+                            {item.name}
+                          </span>
+                          {item.duplicateMatch && (
+                            <span
+                              title={`Correspondência: ${item.duplicateMatch.existingName} (${formatCurrency(item.duplicateMatch.existingAmount)})`}
+                              className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-bold shrink-0"
+                            >
+                              {item.duplicateMatch.reason}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-400 mt-0.5">
                           <span>{item.date}</span>
                           {item.installmentCount > 1 ? (
                             <span
@@ -772,9 +1578,23 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
                               À vista
                             </span>
                           )}
-                          {item.category && (
-                            <span className="text-zinc-500">• {item.category}</span>
-                          )}
+                          <select
+                            aria-label={`Categoria de ${item.name}`}
+                            value={item.category}
+                            onChange={(e) => updateScannedItemCategory(item.id, e.target.value)}
+                            className="bg-[#16161d] border border-zinc-800 rounded-md px-1.5 py-0.5 text-[10px] text-zinc-300 focus:outline-none focus:border-[#00ff7f]"
+                          >
+                            <option value="">Sem categoria</option>
+                            {item.category &&
+                              !(PURCHASE_CATEGORY_TAGS as readonly string[]).includes(item.category) && (
+                                <option value={item.category}>{item.category}</option>
+                              )}
+                            {PURCHASE_CATEGORY_TAGS.map((tag) => (
+                              <option key={tag} value={tag}>
+                                {tag}
+                              </option>
+                            ))}
+                          </select>
                         </div>
                       </div>
                     </div>
@@ -839,12 +1659,17 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
               <button
                 id="btn-add-selected-scanned"
                 type="button"
+                disabled={scannedItems.filter((i) => i.selected).length === 0}
                 onClick={handleAddSelectedPurchases}
-                className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#00ff7f] hover:bg-[#10ef80] text-black text-xs font-black uppercase tracking-wider transition-all shadow-lg shadow-[#00ff7f]/25 hover:scale-[1.02]"
+                className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#00ff7f] hover:bg-[#10ef80] text-black text-xs font-black uppercase tracking-wider transition-all shadow-lg shadow-[#00ff7f]/25 hover:scale-[1.02] cursor-pointer disabled:opacity-40 disabled:hover:scale-100 disabled:cursor-not-allowed"
               >
                 <CheckCircle2 className="w-4 h-4 stroke-[3]" />
                 <span>
-                  Adicionar {scannedItems.filter((i) => i.selected).length} Compras ao Cartão
+                  {(() => {
+                    const countSel = scannedItems.filter((i) => i.selected).length;
+                    if (countSel === 0) return 'Nenhuma Nova Selecionada';
+                    return `Adicionar ${countSel} ${countSel === 1 ? 'Compra' : 'Compras'} ao Cartão`;
+                  })()}
                 </span>
               </button>
             </div>
@@ -1139,20 +1964,74 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
               </div>
             )}
 
-            {/* 5. Categoria Opcional */}
-            <div>
-              <label className="block text-xs font-bold uppercase tracking-wider text-zinc-400 mb-1">
-                Categoria / Tag (Opcional)
-              </label>
-              <input
+            {/* 5. Categoria */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <label className="flex items-center gap-1.5 text-xs font-bold text-zinc-100">
+                  <Tag className="w-3.5 h-3.5 text-zinc-400" />
+                  <span>Categoria</span>
+                </label>
+                {category && (
+                  <button
+                    type="button"
+                    onClick={() => setCategory('')}
+                    className="text-[11px] text-zinc-400 hover:text-white transition-colors cursor-pointer"
+                  >
+                    Limpar
+                  </button>
+                )}
+              </div>
+
+              <div
                 id="input-categoria-compra"
-                type="text"
-                placeholder="Ex: Supermercado, Eletrônicos, Lazer, Viagem"
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                className="w-full bg-[#16161d] border border-zinc-700 rounded-xl px-3.5 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#00ff7f]"
-              />
+                role="group"
+                aria-label="Categoria"
+                className="flex flex-wrap gap-2"
+              >
+                {PURCHASE_CATEGORY_TAGS.map((tag) => {
+                  const isSelected = category === tag;
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      aria-pressed={isSelected}
+                      onClick={() => setCategory(isSelected ? '' : tag)}
+                      className={`px-3.5 py-2 rounded-xl text-xs font-medium border transition-all cursor-pointer ${
+                        isSelected
+                          ? 'bg-[#00ff7f]/15 border-[#00ff7f] text-[#00ff7f] font-semibold shadow-sm shadow-[#00ff7f]/15'
+                          : 'bg-[#16161d] border-zinc-800 text-zinc-300 hover:border-zinc-600 hover:text-white'
+                      }`}
+                    >
+                      {tag}
+                    </button>
+                  );
+                })}
+                {category &&
+                  !(PURCHASE_CATEGORY_TAGS as readonly string[]).includes(category) && (
+                    <button
+                      type="button"
+                      aria-pressed={true}
+                      onClick={() => setCategory('')}
+                      className="px-3.5 py-2 rounded-xl text-xs font-semibold border bg-[#00ff7f]/15 border-[#00ff7f] text-[#00ff7f] shadow-sm shadow-[#00ff7f]/15 transition-all cursor-pointer"
+                    >
+                      {category}
+                    </button>
+                  )}
+              </div>
             </div>
+
+            {/* Duplicate warning for manual entry / single-item scan */}
+            {manualDuplicateMatch && (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200 flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="leading-relaxed">
+                  <strong className="text-amber-300">Possível duplicidade:</strong>{' '}
+                  {manualDuplicateMatch.reason} —{' '}
+                  <span className="font-semibold text-white">{manualDuplicateMatch.existingName}</span> (
+                  {formatCurrency(manualDuplicateMatch.existingAmount)}). Salve apenas se for uma compra diferente.
+                </div>
+              </div>
+            )}
 
             {/* Action Buttons */}
             <div className="flex items-center justify-end gap-3 pt-4 border-t border-zinc-800">
@@ -1160,17 +2039,17 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
                 id="btn-cancel-compra"
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-bold transition-colors"
+                className="px-4 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-bold transition-colors cursor-pointer"
               >
                 Cancelar
               </button>
               <button
                 id="btn-submit-compra"
                 type="submit"
-                className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#00ff7f] hover:bg-[#10ef80] text-black text-xs font-black uppercase tracking-wider transition-all shadow-lg shadow-[#00ff7f]/25 hover:scale-[1.02]"
+                className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#00ff7f] hover:bg-[#10ef80] text-black text-xs font-black uppercase tracking-wider transition-all shadow-lg shadow-[#00ff7f]/25 hover:scale-[1.02] cursor-pointer"
               >
                 <CheckCircle2 className="w-4 h-4 stroke-[3]" />
-                <span>Adicionar Compras</span>
+                <span>{manualDuplicateMatch ? 'Adicionar Mesmo Assim' : 'Adicionar Compras'}</span>
               </button>
             </div>
           </form>

@@ -18,7 +18,7 @@ import {
   ShoppingBag,
   Layers,
 } from 'lucide-react';
-import { CreditCard, CardPurchase } from '../types';
+import { CreditCard, CardPurchase, GoogleDriveSyncConfig } from '../types';
 import {
   formatCurrency,
   formatDateDisplay,
@@ -65,7 +65,8 @@ interface CreditCardsViewProps {
   ) => void;
   isAddModalOpen: boolean;
   setIsAddModalOpen: (open: boolean) => void;
-
+  googleDriveConfig?: GoogleDriveSyncConfig;
+  onUpdateGoogleDriveConfig?: (updated: Partial<GoogleDriveSyncConfig>) => Promise<void>;
 }
 
 export const CreditCardsView: React.FC<CreditCardsViewProps> = ({
@@ -82,6 +83,8 @@ export const CreditCardsView: React.FC<CreditCardsViewProps> = ({
   onUpdateCardPurchaseGroup,
   isAddModalOpen,
   setIsAddModalOpen,
+  googleDriveConfig,
+  onUpdateGoogleDriveConfig,
 }) => {
   const [editingCard, setEditingCard] = useState<CreditCard | null>(null);
   const [cardToDelete, setCardToDelete] = useState<CreditCard | null>(null);
@@ -113,6 +116,8 @@ export const CreditCardsView: React.FC<CreditCardsViewProps> = ({
           setSelectedCardId(null);
           onDeleteCard(id);
         }}
+        googleDriveConfig={googleDriveConfig}
+        onUpdateGoogleDriveConfig={onUpdateGoogleDriveConfig}
       />
     );
   }
@@ -532,7 +537,10 @@ export const CreditCardsView: React.FC<CreditCardsViewProps> = ({
           isOpen={true}
           onClose={() => setPurchaseModalCard(null)}
           card={purchaseModalCard}
+          existingPurchases={cardPurchases}
           onAddPurchase={onAddCardPurchase}
+          googleDriveConfig={googleDriveConfig}
+          onUpdateGoogleDriveConfig={onUpdateGoogleDriveConfig}
         />
       )}
 

@@ -134,3 +134,32 @@ export interface MarketPriceSearchRecord {
   source?: string;
 }
 
+export const DEFAULT_GOOGLE_DRIVE_FOLDER_URL =
+  'https://drive.google.com/drive/folders/1VNRVfaAX5XfBuVwUYZ1RKUj6bntXox4v';
+
+export interface GoogleDriveCardLastPush {
+  cardId: string;
+  cardName: string;
+  folderPath: string;
+  folderId?: string;
+  folderUrl?: string;
+  targetYear: number;
+  targetMonth: number; // 0-indexed (0 = Janeiro, 11 = Dezembro)
+  purchaseCount: number;
+  totalAmount: number;
+  fileName?: string;
+  pushedAt: string; // ISO string
+  pushedDateKey: string; // YYYY-MM-DD
+  mode: 'auto' | 'manual' | 'print';
+}
+
+export interface GoogleDriveSyncConfig {
+  rootFolderUrl: string;
+  enabled: boolean;
+  scheduleTime: string; // HH:mm (ex: '23:00')
+  alwaysCurrentMonth: boolean;
+  autoCreateMissingFolders: boolean;
+  cardFolderNames?: Record<string, string>;
+  lastPushByCard?: Record<string, GoogleDriveCardLastPush>;
+  lastDailyPushDate?: string; // YYYY-MM-DD
+}
