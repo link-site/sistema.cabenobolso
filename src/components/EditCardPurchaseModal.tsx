@@ -1,12 +1,15 @@
-import React, { useState, useEffect } from 'react';
-import { X, Pencil, DollarSign, Calendar, Tag, AlertCircle, Layers, Check } from 'lucide-react';
-import { CardPurchase } from '../types';
+import React, { useState, useEffect, useMemo } from 'react';
+import { X, Pencil, DollarSign, Calendar, Tag, AlertCircle, Layers, Check, Plus, Trash2 } from 'lucide-react';
+import { CardPurchase, TagItem, TransactionType } from '../types';
 import { formatCurrency, parseCurrencyInput, formatDateDisplay } from '../utils/formatters';
 
 interface EditCardPurchaseModalProps {
   isOpen: boolean;
   onClose: () => void;
   purchase: CardPurchase | null;
+  tags?: TagItem[];
+  onAddTag?: (name: string, targetType: TransactionType) => void;
+  onDeleteTag?: (id: string) => void;
   onSaveSingle: (id: string, updated: Partial<CardPurchase>) => void;
   onSaveGroup: (
     groupId: string,
@@ -20,7 +23,7 @@ interface EditCardPurchaseModalProps {
   ) => void;
 }
 
-const CATEGORY_SUGGESTIONS = [
+const PURCHASE_CATEGORY_TAGS = [
   'Alimentação',
   'Mercado',
   'Farmácia',
@@ -40,6 +43,9 @@ export const EditCardPurchaseModal: React.FC<EditCardPurchaseModalProps> = ({
   isOpen,
   onClose,
   purchase,
+  tags = [],
+  onAddTag,
+  onDeleteTag,
   onSaveSingle,
   onSaveGroup,
 }) => {
@@ -51,6 +57,11 @@ export const EditCardPurchaseModal: React.FC<EditCardPurchaseModalProps> = ({
   const [updateScope, setUpdateScope] = useState<'single' | 'all'>('single');
   const [error, setError] = useState('');
 
+  // New tag creation state
+  const [isAddingTag, setIsAddingTag] = useState(false);
+  const [newTagInput, setNewTagInput] = useState('');
+  const [tagInputError, setTagInputError] = useState('');
+
   useEffect(() => {
     if (purchase && isOpen) {
       setName(purchase.name);
@@ -60,8 +71,42 @@ export const EditCardPurchaseModal: React.FC<EditCardPurchaseModalProps> = ({
       setCategory(purchase.category || 'Outros');
       setUpdateScope('single');
       setError('');
+      setIsAddingTag(false);
+      setNewTagInput('');
+      setTagInputError('');
     }
   }, [purchase, isOpen]);
+
+  // Combined category tags (defaults + custom user tags)
+  const allCategoryTags = useMemo(() => {
+    const map = new Map<string, { name: string; id?: string; isCustom: boolean }>();
+    for (const t of PURCHASE_CATEGORY_TAGS) {
+      map.set(t.toLowerCase(), { name: t, isCustom: false });
+    }
+    for (const t of tags) {
+      if (t.targetType === 'gasto' && t.name?.trim()) {
+        map.set(t.name.toLowerCase(), { name: t.name.trim(), id: t.id, isCustom: true });
+      }
+    }
+    return Array.from(map.values());
+  }, [tags]);
+
+  const handleCreateNewTag = () => {
+    const trimmed = newTagInput.trim();
+    if (!trimmed) return;
+    const exists = allCategoryTags.some((t) => t.name.toLowerCase() === trimmed.toLowerCase());
+    if (exists) {
+      setTagInputError('Esta categoria já existe.');
+      return;
+    }
+    if (onAddTag) {
+      onAddTag(trimmed, 'gasto');
+    }
+    setCategory(trimmed);
+    setNewTagInput('');
+    setIsAddingTag(false);
+    setTagInputError('');
+  };
 
   if (!isOpen || !purchase) return null;
 
@@ -84,7 +129,6 @@ export const EditCardPurchaseModal: React.FC<EditCardPurchaseModalProps> = ({
     }
 
     if (isInstallment && updateScope === 'all' && purchase.purchaseGroupId) {
-      // Atualiza todas as parcelas do grupo
       const newTotal = parsedAmount * purchase.installmentCount;
       onSaveGroup(purchase.purchaseGroupId, {
         name: trimmedName,
@@ -94,7 +138,6 @@ export const EditCardPurchaseModal: React.FC<EditCardPurchaseModalProps> = ({
         purchaseDate,
       });
     } else {
-      // Atualiza apenas esta parcela específica
       const updatedTotal = isInstallment
         ? purchase.totalAmount
         : parsedAmount;
@@ -162,7 +205,7 @@ export const EditCardPurchaseModal: React.FC<EditCardPurchaseModalProps> = ({
             </div>
           )}
 
-          {/* Se for parcelada: escolha de escopo (apenas esta parcela ou todas) */}
+          {/* Se for parcelada: escolha de escopo */}
           {isInstallment && (
             <div className="p-3.5 rounded-xl bg-[#141419] border border-zinc-800 space-y-2">
               <label className="text-xs font-bold text-zinc-300 flex items-center gap-1.5">
@@ -293,7 +336,6 @@ export const EditCardPurchaseModal: React.FC<EditCardPurchaseModalProps> = ({
               />
             </div>
 
-            {/* Mês / Data de Vencimento da Fatura (apenas quando editando parcela individual) */}
             {(!isInstallment || updateScope === 'single') && (
               <div className="space-y-1.5">
                 <label className="text-xs font-bold text-zinc-300 flex items-center gap-1.5">
@@ -311,28 +353,126 @@ export const EditCardPurchaseModal: React.FC<EditCardPurchaseModalProps> = ({
             )}
           </div>
 
-          {/* Categoria */}
-          <div className="space-y-1.5">
-            <label className="text-xs font-bold text-zinc-300 flex items-center gap-1.5">
-              <Tag className="w-3.5 h-3.5 text-zinc-500" />
-              Categoria
-            </label>
-            <div className="flex flex-wrap gap-1.5 mb-2">
-              {CATEGORY_SUGGESTIONS.map((cat) => (
+          {/* Categoria & Tags */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <label className="flex items-center gap-1.5 text-xs font-bold text-zinc-100">
+                <Tag className="w-3.5 h-3.5 text-zinc-400" />
+                <span>Categoria</span>
+              </label>
+              {category && (
                 <button
                   type="button"
-                  key={cat}
-                  onClick={() => setCategory(cat)}
-                  className={`text-[11px] px-2.5 py-1 rounded-lg border transition-colors ${
-                    category === cat
-                      ? 'bg-[#00ff7f]/20 border-[#00ff7f] text-[#00ff7f] font-bold'
-                      : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:border-zinc-700'
-                  }`}
+                  onClick={() => setCategory('')}
+                  className="text-[11px] text-zinc-400 hover:text-white transition-colors cursor-pointer"
                 >
-                  {cat}
+                  Limpar
                 </button>
-              ))}
+              )}
             </div>
+
+            <div
+              id="input-edit-categoria-compra"
+              role="group"
+              aria-label="Categoria"
+              className="flex flex-wrap gap-2 items-center"
+            >
+              {allCategoryTags.map((item) => {
+                const isSelected = category === item.name;
+                return (
+                  <div
+                    key={item.name}
+                    className={`group flex items-center rounded-xl text-xs font-medium border transition-all ${
+                      isSelected
+                        ? 'bg-[#00ff7f]/15 border-[#00ff7f] text-[#00ff7f] font-semibold shadow-sm shadow-[#00ff7f]/15'
+                        : 'bg-[#16161d] border-zinc-800 text-zinc-300 hover:border-zinc-600 hover:text-white'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={isSelected}
+                      onClick={() => setCategory(isSelected ? '' : item.name)}
+                      className="px-3 py-2 cursor-pointer focus:outline-none"
+                    >
+                      {item.name}
+                    </button>
+                    {item.isCustom && item.id && onDeleteTag && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteTag(item.id!);
+                          if (category === item.name) setCategory('');
+                        }}
+                        className="pr-2.5 pl-1 py-2 text-zinc-500 hover:text-rose-400 transition-colors cursor-pointer"
+                        title={`Excluir tag "${item.name}"`}
+                        aria-label={`Excluir tag ${item.name}`}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+
+              {!isAddingTag ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsAddingTag(true);
+                    setTagInputError('');
+                  }}
+                  className="flex items-center gap-1 px-3.5 py-2 rounded-xl text-xs font-bold bg-zinc-900 hover:bg-zinc-800 text-[#00ff7f] border border-zinc-800 hover:border-[#00ff7f]/40 transition-all cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Nova Tag</span>
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5 p-1.5 rounded-xl bg-[#16161d] border border-zinc-700 w-full sm:w-auto">
+                  <input
+                    type="text"
+                    placeholder="Nome da tag..."
+                    value={newTagInput}
+                    onChange={(e) => {
+                      setNewTagInput(e.target.value);
+                      setTagInputError('');
+                    }}
+                    className="bg-transparent text-xs text-white placeholder-zinc-500 px-2 py-1 focus:outline-none w-36"
+                    autoFocus
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleCreateNewTag();
+                      } else if (e.key === 'Escape') {
+                        setIsAddingTag(false);
+                        setNewTagInput('');
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCreateNewTag}
+                    className="px-2.5 py-1 rounded-lg bg-[#00ff7f] hover:bg-[#10ef80] text-black font-extrabold text-[11px] cursor-pointer"
+                  >
+                    Criar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsAddingTag(false);
+                      setNewTagInput('');
+                      setTagInputError('');
+                    }}
+                    className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-[11px] cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              )}
+            </div>
+            {tagInputError && (
+              <p className="text-[10px] text-rose-400 font-medium pl-1">{tagInputError}</p>
+            )}
             <input
               type="text"
               id="input-edit-purchase-category"

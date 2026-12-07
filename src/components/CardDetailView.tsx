@@ -21,7 +21,7 @@ import {
   HardDrive,
   ChevronDown,
 } from 'lucide-react';
-import { CreditCard, CardPurchase, GoogleDriveSyncConfig } from '../types';
+import { CreditCard, CardPurchase, GoogleDriveSyncConfig, TagItem, TransactionType } from '../types';
 import {
   formatCurrency,
   formatDateDisplay,
@@ -67,6 +67,9 @@ interface CardDetailViewProps {
   onDeleteCard?: (id: string) => void;
   googleDriveConfig?: GoogleDriveSyncConfig;
   onUpdateGoogleDriveConfig?: (updated: Partial<GoogleDriveSyncConfig>) => Promise<void>;
+  tags: TagItem[];
+  onAddTag: (name: string, targetType: TransactionType) => void;
+  onDeleteTag: (id: string) => void;
 }
 
 export const CardDetailView: React.FC<CardDetailViewProps> = ({
@@ -82,6 +85,9 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
   onDeleteCard,
   googleDriveConfig,
   onUpdateGoogleDriveConfig,
+  tags,
+  onAddTag,
+  onDeleteTag,
 }) => {
   // Mês e ano ativo da fatura do cartão (mês seguinte ao calendário atual)
   const activeBilling = useMemo(() => getActiveCardBillingMonth(), []);
@@ -732,6 +738,9 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
         initialShowDrivePicker={openModalWithDrivePicker}
         googleDriveConfig={googleDriveConfig}
         onUpdateGoogleDriveConfig={onUpdateGoogleDriveConfig}
+        tags={tags}
+        onAddTag={onAddTag}
+        onDeleteTag={onDeleteTag}
       />
 
       {/* Modal de Confirmação: Excluir Parcela Específica */}
@@ -901,6 +910,9 @@ export const CardDetailView: React.FC<CardDetailViewProps> = ({
         isOpen={!!editingPurchase}
         onClose={() => setEditingPurchase(null)}
         purchase={editingPurchase}
+        tags={tags}
+        onAddTag={onAddTag}
+        onDeleteTag={onDeleteTag}
         onSaveSingle={(id, updated) => {
           if (onUpdatePurchase) {
             onUpdatePurchase(id, updated);

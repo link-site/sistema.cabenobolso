@@ -17,8 +17,9 @@ import {
   ArrowRight,
   ShoppingBag,
   Layers,
+  Tag as TagIcon,
 } from 'lucide-react';
-import { CreditCard, CardPurchase, GoogleDriveSyncConfig } from '../types';
+import { CreditCard, CardPurchase, GoogleDriveSyncConfig, TagItem, TransactionType } from '../types';
 import {
   formatCurrency,
   formatDateDisplay,
@@ -67,6 +68,9 @@ interface CreditCardsViewProps {
   setIsAddModalOpen: (open: boolean) => void;
   googleDriveConfig?: GoogleDriveSyncConfig;
   onUpdateGoogleDriveConfig?: (updated: Partial<GoogleDriveSyncConfig>) => Promise<void>;
+  tags: TagItem[];
+  onAddTag: (name: string, targetType: TransactionType) => void;
+  onDeleteTag: (id: string) => void;
 }
 
 export const CreditCardsView: React.FC<CreditCardsViewProps> = ({
@@ -85,6 +89,9 @@ export const CreditCardsView: React.FC<CreditCardsViewProps> = ({
   setIsAddModalOpen,
   googleDriveConfig,
   onUpdateGoogleDriveConfig,
+  tags,
+  onAddTag,
+  onDeleteTag,
 }) => {
   const [editingCard, setEditingCard] = useState<CreditCard | null>(null);
   const [cardToDelete, setCardToDelete] = useState<CreditCard | null>(null);
@@ -118,6 +125,9 @@ export const CreditCardsView: React.FC<CreditCardsViewProps> = ({
         }}
         googleDriveConfig={googleDriveConfig}
         onUpdateGoogleDriveConfig={onUpdateGoogleDriveConfig}
+        tags={tags}
+        onAddTag={onAddTag}
+        onDeleteTag={onDeleteTag}
       />
     );
   }
@@ -541,6 +551,9 @@ export const CreditCardsView: React.FC<CreditCardsViewProps> = ({
           onAddPurchase={onAddCardPurchase}
           googleDriveConfig={googleDriveConfig}
           onUpdateGoogleDriveConfig={onUpdateGoogleDriveConfig}
+          tags={tags}
+          onAddTag={onAddTag}
+          onDeleteTag={onDeleteTag}
         />
       )}
 

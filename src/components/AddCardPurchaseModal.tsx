@@ -26,12 +26,16 @@ import {
   RefreshCw,
   Download,
   Settings,
+  Plus,
+  Trash2,
 } from 'lucide-react';
 import {
   CreditCard,
   CardPurchase,
   GoogleDriveSyncConfig,
   DEFAULT_GOOGLE_DRIVE_FOLDER_URL,
+  TagItem,
+  TransactionType,
 } from '../types';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -131,6 +135,9 @@ interface AddCardPurchaseModalProps {
   onClose: () => void;
   card: CreditCard;
   existingPurchases?: CardPurchase[];
+  tags?: TagItem[];
+  onAddTag?: (name: string, targetType: TransactionType) => void;
+  onDeleteTag?: (id: string) => void;
   onAddPurchase: (params: {
     cardId: string;
     name: string;
@@ -154,6 +161,9 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
   onClose,
   card,
   existingPurchases = [],
+  tags = [],
+  onAddTag,
+  onDeleteTag,
   onAddPurchase,
   initialImageFile = null,
   initialShowDrivePicker = false,
@@ -220,6 +230,11 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
   const [downloadingDriveId, setDownloadingDriveId] = useState<string | null>(null);
   const isFetchingDriveRef = useRef(false);
 
+  // New tag creation state inside category section
+  const [isAddingTag, setIsAddingTag] = useState(false);
+  const [newTagInput, setNewTagInput] = useState('');
+  const [tagInputError, setTagInputError] = useState('');
+
   // Error feedback
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -268,6 +283,9 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
       setDriveEnableApiUrl(null);
       setDownloadingDriveId(null);
       isFetchingDriveRef.current = false;
+      setIsAddingTag(false);
+      setNewTagInput('');
+      setTagInputError('');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, card.id, card.closingDay, initialShowDrivePicker]);
@@ -283,6 +301,37 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
     driveCardFolderInput ||
     card.name
   ).trim();
+
+  // Combined category tags (defaults + custom user tags)
+  const allCategoryTags = useMemo(() => {
+    const map = new Map<string, { name: string; id?: string; isCustom: boolean }>();
+    for (const t of PURCHASE_CATEGORY_TAGS) {
+      map.set(t.toLowerCase(), { name: t, isCustom: false });
+    }
+    for (const t of tags) {
+      if (t.targetType === 'gasto' && t.name?.trim()) {
+        map.set(t.name.toLowerCase(), { name: t.name.trim(), id: t.id, isCustom: true });
+      }
+    }
+    return Array.from(map.values());
+  }, [tags]);
+
+  const handleCreateNewTag = () => {
+    const trimmed = newTagInput.trim();
+    if (!trimmed) return;
+    const exists = allCategoryTags.some((t) => t.name.toLowerCase() === trimmed.toLowerCase());
+    if (exists) {
+      setTagInputError('Esta categoria já existe.');
+      return;
+    }
+    if (onAddTag) {
+      onAddTag(trimmed, 'gasto');
+    }
+    setCategory(trimmed);
+    setNewTagInput('');
+    setIsAddingTag(false);
+    setTagInputError('');
+  };
 
   const fetchDrivePrints = async (
     tokenOverride?: string,
@@ -1986,38 +2035,105 @@ export const AddCardPurchaseModal: React.FC<AddCardPurchaseModalProps> = ({
                 id="input-categoria-compra"
                 role="group"
                 aria-label="Categoria"
-                className="flex flex-wrap gap-2"
+                className="flex flex-wrap gap-2 items-center"
               >
-                {PURCHASE_CATEGORY_TAGS.map((tag) => {
-                  const isSelected = category === tag;
+                {allCategoryTags.map((item) => {
+                  const isSelected = category === item.name;
                   return (
-                    <button
-                      key={tag}
-                      type="button"
-                      aria-pressed={isSelected}
-                      onClick={() => setCategory(isSelected ? '' : tag)}
-                      className={`px-3.5 py-2 rounded-xl text-xs font-medium border transition-all cursor-pointer ${
+                    <div
+                      key={item.name}
+                      className={`group flex items-center rounded-xl text-xs font-medium border transition-all ${
                         isSelected
                           ? 'bg-[#00ff7f]/15 border-[#00ff7f] text-[#00ff7f] font-semibold shadow-sm shadow-[#00ff7f]/15'
                           : 'bg-[#16161d] border-zinc-800 text-zinc-300 hover:border-zinc-600 hover:text-white'
                       }`}
                     >
-                      {tag}
-                    </button>
+                      <button
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() => setCategory(isSelected ? '' : item.name)}
+                        className="px-3 py-2 cursor-pointer focus:outline-none"
+                      >
+                        {item.name}
+                      </button>
+                      {item.isCustom && item.id && onDeleteTag && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteTag(item.id!);
+                            if (category === item.name) setCategory('');
+                          }}
+                          className="pr-2.5 pl-1 py-2 text-zinc-500 hover:text-rose-400 transition-colors cursor-pointer"
+                          title={`Excluir tag "${item.name}"`}
+                          aria-label={`Excluir tag ${item.name}`}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
                   );
                 })}
-                {category &&
-                  !(PURCHASE_CATEGORY_TAGS as readonly string[]).includes(category) && (
+
+                {/* Add New Tag button / inline input */}
+                {!isAddingTag ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsAddingTag(true);
+                      setTagInputError('');
+                    }}
+                    className="flex items-center gap-1 px-3.5 py-2 rounded-xl text-xs font-bold bg-zinc-900 hover:bg-zinc-800 text-[#00ff7f] border border-zinc-800 hover:border-[#00ff7f]/40 transition-all cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Nova Tag</span>
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1.5 p-1.5 rounded-xl bg-[#16161d] border border-zinc-700 w-full sm:w-auto">
+                    <input
+                      type="text"
+                      placeholder="Nome da tag..."
+                      value={newTagInput}
+                      onChange={(e) => {
+                        setNewTagInput(e.target.value);
+                        setTagInputError('');
+                      }}
+                      className="bg-transparent text-xs text-white placeholder-zinc-500 px-2 py-1 focus:outline-none w-36"
+                      autoFocus
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleCreateNewTag();
+                        } else if (e.key === 'Escape') {
+                          setIsAddingTag(false);
+                          setNewTagInput('');
+                        }
+                      }}
+                    />
                     <button
                       type="button"
-                      aria-pressed={true}
-                      onClick={() => setCategory('')}
-                      className="px-3.5 py-2 rounded-xl text-xs font-semibold border bg-[#00ff7f]/15 border-[#00ff7f] text-[#00ff7f] shadow-sm shadow-[#00ff7f]/15 transition-all cursor-pointer"
+                      onClick={handleCreateNewTag}
+                      className="px-2.5 py-1 rounded-lg bg-[#00ff7f] hover:bg-[#10ef80] text-black font-extrabold text-[11px] cursor-pointer"
                     >
-                      {category}
+                      Criar
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAddingTag(false);
+                        setNewTagInput('');
+                        setTagInputError('');
+                      }}
+                      className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-[11px] cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                )}
               </div>
+              {tagInputError && (
+                <p className="text-[10px] text-rose-400 font-medium pl-1">{tagInputError}</p>
+              )}
             </div>
 
             {/* Duplicate warning for manual entry / single-item scan */}

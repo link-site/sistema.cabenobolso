@@ -70,7 +70,6 @@ function MainApp() {
     addMarketSearchRecord,
     clearMarketSearches,
     telegramConfig,
-    telegramLogs,
     updateTelegramConfig,
     googleDriveConfig,
     updateGoogleDriveConfig,
@@ -162,6 +161,9 @@ function MainApp() {
                 <CreditCardsView
                   cards={cards}
                   cardPurchases={cardPurchases}
+                  tags={tags}
+                  onAddTag={addTag}
+                  onDeleteTag={deleteTag}
                   onAddCard={addCard}
                   onUpdateCard={updateCard}
                   onDeleteCard={deleteCard}
@@ -222,7 +224,6 @@ function MainApp() {
                   cards={cards}
                   cardPurchases={cardPurchases}
                   telegramConfig={telegramConfig}
-                  telegramLogs={telegramLogs}
                   onUpdateTelegramConfig={updateTelegramConfig}
                   onNavigateToBudget={(year, month) => {
                     setTargetBudgetMonth({ year, month });
